@@ -4,7 +4,7 @@ import {
 } from "@cowprotocol/sdk-composable";
 import { BytesLike, ethers, providers } from "ethers";
 
-import { ChainContext } from "../../services/chain";
+import { ChainContext, isAaveProtectionOwner } from "../../services/chain";
 import {
   ComposableCoW__factory,
   ConditionalOrderCreatedEvent,
@@ -358,10 +358,22 @@ function addOrder(registration: Registration, context: ChainContext): boolean {
 }
 
 function isRegistrationAllowed(
-  { tx, owner, params }: Registration,
+  { tx, owner, params, proof, composableCow }: Registration,
   context: ChainContext,
   conditionalOrderId: string
 ): boolean {
+  const aave =
+    context.aaveProtectionHandler?.toLowerCase() ===
+    params.handler.toLowerCase();
+  if (
+    aave &&
+    (proof !== null ||
+      composableCow.toLowerCase() !== context.contract.address.toLowerCase() ||
+      !isAaveProtectionOwner(context, owner))
+  ) {
+    return false;
+  }
+
   const { filterPolicy } = context;
   return (
     !filterPolicy ||

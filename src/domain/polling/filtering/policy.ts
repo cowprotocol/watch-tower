@@ -77,6 +77,10 @@ export class FilterPolicy {
     return this.config.defaultAction;
   }
 
+  acceptsOwner(owner: string): boolean {
+    return this.config?.owners.get(owner.toLowerCase()) === FilterAction.ACCEPT;
+  }
+
   private convertToMap(
     object?: { [k: string]: FilterActionSchema },
     normalizeAddress = false
