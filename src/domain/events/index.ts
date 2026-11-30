@@ -2,11 +2,10 @@ import {
   ConditionalOrder,
   ConditionalOrderParams,
 } from "@cowprotocol/sdk-composable";
-import { BytesLike, ethers } from "ethers";
+import { BytesLike, ethers, providers } from "ethers";
 
 import { ChainContext } from "../../services/chain";
 import {
-  ComposableCoW,
   ComposableCoW__factory,
   ConditionalOrderCreatedEvent,
   IConditionalOrder,
@@ -26,6 +25,91 @@ import { policy } from "../polling/filtering";
 
 const composableCow = ComposableCoW__factory.createInterface();
 
+type DecodedRegistration =
+  | {
+      kind: "single";
+      owner: Owner;
+      params: ConditionalOrderParams;
+      composableCow: string;
+    }
+  | {
+      kind: "merkle";
+      owner: Owner;
+      root: string;
+      proof: MerkleRootSetEvent["args"]["proof"];
+      composableCow: string;
+    };
+
+type Registration = {
+  tx: string;
+  owner: Owner;
+  params: ConditionalOrderParams;
+  proof: Proof | null;
+  composableCow: string;
+  blockNumber: number;
+};
+
+function normalizeParams(
+  params:
+    | IConditionalOrder.ConditionalOrderParamsStruct
+    | IConditionalOrder.ConditionalOrderParamsStructOutput
+): ConditionalOrderParams {
+  const normalized = toConditionalOrderParams(params);
+  return {
+    ...normalized,
+    handler: ethers.utils.getAddress(normalized.handler),
+  };
+}
+
+function decodeRegistration(event: providers.Log): DecodedRegistration | null {
+  const composableCowAddress = ethers.utils.getAddress(event.address);
+
+  if (
+    event.topics[0] === composableCow.getEventTopic("ConditionalOrderCreated")
+  ) {
+    const { owner, params } = composableCow.decodeEventLog(
+      "ConditionalOrderCreated",
+      event.data,
+      event.topics
+    ) as ConditionalOrderCreatedEvent["args"];
+    return {
+      kind: "single",
+      owner: ethers.utils.getAddress(owner),
+      params: normalizeParams(params),
+      composableCow: composableCowAddress,
+    };
+  }
+
+  if (event.topics[0] === composableCow.getEventTopic("MerkleRootSet")) {
+    const { owner, root, proof } = composableCow.decodeEventLog(
+      "MerkleRootSet",
+      event.data,
+      event.topics
+    ) as MerkleRootSetEvent["args"];
+    return {
+      kind: "merkle",
+      owner: ethers.utils.getAddress(owner),
+      root,
+      proof,
+      composableCow: composableCowAddress,
+    };
+  }
+
+  return null;
+}
+
+export function orderRegistrationTopics(owners?: string[]) {
+  const ownerTopics = composableCow.encodeFilterTopics(
+    "ConditionalOrderCreated",
+    [owners ?? null]
+  )[1];
+  const eventTopics = [
+    composableCow.getEventTopic("ConditionalOrderCreated"),
+    composableCow.getEventTopic("MerkleRootSet"),
+  ];
+  return ownerTopics ? [eventTopics, ownerTopics] : [eventTopics];
+}
+
 /**
  * Process a new order event for `ComposableCoW` contract:
  * - `ConditionalOrderCreated`
@@ -36,7 +120,7 @@ const composableCow = ComposableCoW__factory.createInterface();
  */
 export async function processNewOrderEvent(
   context: ChainContext,
-  event: ConditionalOrderCreatedEvent
+  event: providers.Log
 ) {
   const { chainId, registry } = context;
 
@@ -60,7 +144,7 @@ export async function processNewOrderEvent(
       metrics.ownersTotal.labels(network).inc();
       metrics.activeOrdersTotal.labels(network).inc();
       numContractsAdded++;
-    } else {
+    } else if (error) {
       log.error(
         `Failed to register Smart Order from tx ${tx} on block ${blockNumber}. Error: ${error}`
       );
@@ -96,7 +180,7 @@ export async function processNewOrderEvent(
 }
 
 async function decodeAndAddOrder(
-  event: ConditionalOrderCreatedEvent | MerkleRootSetEvent,
+  event: providers.Log,
   context: ChainContext
 ): Promise<{ error: boolean; added: boolean }> {
   const { chainId, registry } = context;
@@ -110,50 +194,33 @@ async function decodeAndAddOrder(
   let added = false;
 
   try {
-    // Check if the log is a ConditionalOrderCreated event
-    if (
-      event.topics[0] === composableCow.getEventTopic("ConditionalOrderCreated")
-    ) {
-      const eventLog = event as ConditionalOrderCreatedEvent;
-      // Decode the log
-      const [owner, params] = composableCow.decodeEventLog(
-        "ConditionalOrderCreated",
-        eventLog.data,
-        eventLog.topics
-      ) as [string, IConditionalOrder.ConditionalOrderParamsStruct];
-
-      // Attempt to add the conditional order to the registry
+    const registration = decodeRegistration(event);
+    if (registration?.kind === "single") {
       added = addOrder(
-        eventLog.transactionHash,
-        owner,
-        toConditionalOrderParams(params),
-        null,
-        eventLog.address,
-        event.blockNumber,
+        {
+          tx,
+          owner: registration.owner,
+          params: registration.params,
+          proof: null,
+          composableCow: registration.composableCow,
+          blockNumber: event.blockNumber,
+        },
         context
       );
       if (added) {
         metrics.singleOrdersTotal.labels(network).inc();
       }
-    } else if (
-      event.topics[0] == composableCow.getEventTopic("MerkleRootSet")
-    ) {
-      const eventLog = event as MerkleRootSetEvent;
-      const [owner, root, proof] = composableCow.decodeEventLog(
-        "MerkleRootSet",
-        eventLog.data,
-        eventLog.topics
-      ) as [string, BytesLike, ComposableCoW.ProofStruct];
-
+    } else if (registration?.kind === "merkle") {
+      const { owner, root, proof } = registration;
       // First need to flush the owner's conditional orders that do not have the merkle root set
-      flush(owner, root, registry);
+      flush(owner, root, registration.composableCow, registry);
 
       // Only continue processing if the proofs have been emitted
-      if (proof.location === 1) {
+      if (proof.location.eq(1)) {
         // Decode the proof.data
-        const proofData = ethers.utils.defaultAbiCoder.decode(
+        const [proofData] = ethers.utils.defaultAbiCoder.decode(
           ["bytes[]"],
-          proof.data as BytesLike
+          proof.data
         );
 
         for (const order of proofData) {
@@ -167,16 +234,19 @@ async function decodeAndAddOrder(
           );
           // Attempt to add the conditional order to the registry
 
-          added = addOrder(
-            event.transactionHash,
-            owner,
-            toConditionalOrderParams(decodedOrder[1]),
-            { merkleRoot: root, path: decodedOrder[0] },
-            eventLog.address,
-            event.blockNumber,
+          const orderAdded = addOrder(
+            {
+              tx,
+              owner,
+              params: normalizeParams(decodedOrder[1]),
+              proof: { merkleRoot: root, path: decodedOrder[0] },
+              composableCow: registration.composableCow,
+              blockNumber: event.blockNumber,
+            },
             context
           );
-          if (added) {
+          if (orderAdded) {
+            added = true;
             metrics.merkleRootTotal.labels(network).inc();
           }
         }
@@ -196,44 +266,20 @@ async function decodeAndAddOrder(
 /**
  * Attempt to add a conditional order to the registry
  *
- * @param tx transaction that created the conditional order
- * @param owner to add the conditional order to
- * @param params for the conditional order
- * @param proof for the conditional order (if it is part of a merkle root)
- * @param composableCow address of the contract that emitted the event
- * @param registry of all conditional orders
+ * @param registration decoded order and the event that created it
+ * @param context chain registry and registration policy
  */
-function addOrder(
-  tx: string,
-  owner: Owner,
-  params: ConditionalOrderParams,
-  proof: Proof | null,
-  composableCow: string,
-  blockNumber: number,
-  context: ChainContext
-): boolean {
-  const { chainId, registry, filterPolicy } = context;
+function addOrder(registration: Registration, context: ChainContext): boolean {
+  const { tx, owner, params, proof, composableCow, blockNumber } = registration;
+  const { chainId, registry } = context;
   const log = getLogger({ name: "addOrder", chainId, blockNumber });
   const { handler, salt, staticInput } = params;
   const { network, ownerOrders } = registry;
-
-  const conditionalOrderParams = toConditionalOrderParams(params);
   const conditionalOrderId = ConditionalOrder.leafToId(params);
 
-  // Apply the filter policy, in case this order should be dropped
-  if (filterPolicy) {
-    const filterResult = filterPolicy.preFilter({
-      conditionalOrderId,
-      transaction: tx,
-      owner,
-      conditionalOrderParams,
-    });
-
-    if (filterResult === policy.FilterAction.DROP) {
-      // Drop the order
-      log.info("Not adding the conditional order. Reason: AcceptPolicy: DROP");
-      return false;
-    }
+  if (!isRegistrationAllowed(registration, context, conditionalOrderId)) {
+    log.info("Not adding the conditional order. Registration rejected");
+    return false;
   }
 
   if (ownerOrders.has(owner)) {
@@ -253,7 +299,16 @@ function addOrder(
         !!conditionalOrder &&
         getAreConditionalOrderParamsEqual(conditionalOrder.params, params);
 
-      if (areConditionalOrderParamsEqual) {
+      const sameSource =
+        conditionalOrder.composableCow?.toLowerCase() ===
+          composableCow.toLowerCase() &&
+        (conditionalOrder.proof === null
+          ? proof === null
+          : proof !== null &&
+            ethers.utils.hexlify(conditionalOrder.proof.merkleRoot) ===
+              ethers.utils.hexlify(proof.merkleRoot));
+
+      if (areConditionalOrderParamsEqual && sameSource) {
         exists = true;
         break;
       }
@@ -302,13 +357,36 @@ function addOrder(
   return false;
 }
 
+function isRegistrationAllowed(
+  { tx, owner, params }: Registration,
+  context: ChainContext,
+  conditionalOrderId: string
+): boolean {
+  const { filterPolicy } = context;
+  return (
+    !filterPolicy ||
+    filterPolicy.preFilter({
+      conditionalOrderId,
+      transaction: tx,
+      owner,
+      conditionalOrderParams: params,
+    }) !== policy.FilterAction.DROP
+  );
+}
+
 /**
  * Flush the conditional orders of an owner that do not have the merkle root set
  * @param owner to check for conditional orders to flush
  * @param root the merkle root to check against
+ * @param composableCow contract that emitted the merkle root
  * @param registry of all conditional orders
  */
-function flush(owner: Owner, root: BytesLike, registry: Registry) {
+function flush(
+  owner: Owner,
+  root: BytesLike,
+  composableCow: string,
+  registry: Registry
+) {
   if (!registry.ownerOrders.has(owner)) return;
 
   const conditionalOrders = registry.ownerOrders.get(owner);
@@ -318,6 +396,8 @@ function flush(owner: Owner, root: BytesLike, registry: Registry) {
   for (const conditionalOrder of conditionalOrders.values()) {
     if (
       conditionalOrder.proof !== null &&
+      conditionalOrder.composableCow?.toLowerCase() ===
+        composableCow.toLowerCase() &&
       conditionalOrder.proof.merkleRoot !== root
     ) {
       // Delete the conditional order
