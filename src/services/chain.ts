@@ -610,7 +610,7 @@ async function replayStartBlock(
   return deploymentBlock;
 }
 
-async function pollContractForEvents(
+export async function pollContractForEvents(
   fromBlock: number,
   toBlock: number,
   { provider, addresses }: Pick<ChainContext, "provider" | "addresses">
