@@ -52,7 +52,7 @@ const apiPortOption = new Option(
 
 const oneShotOption = new Option(
   "--one-shot",
-  "Catch up, check stored rules at the current head, and exit"
+  "Run the watch-tower once and exit"
 )
   .default(false)
   .env("ONE_SHOT");
