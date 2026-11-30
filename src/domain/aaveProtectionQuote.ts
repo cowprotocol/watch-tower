@@ -196,7 +196,7 @@ export async function quoteAaveProtection(
     },
     cap: config.cap.toBigInt(),
     target: config.targetHF.toBigInt(),
-    liquidationThreshold: inputs.liquidationThreshold.toBigInt(),
+    liquidationThreshold: BigInt(inputs.liquidationThresholdBps),
     premiumBps: inputs.premiumBps.toBigInt(),
     collateralDebitBuffer: inputs.collateralDebitBuffer.toBigInt(),
   };

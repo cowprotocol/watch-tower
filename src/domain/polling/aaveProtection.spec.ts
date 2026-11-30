@@ -95,36 +95,34 @@ async function fixture(dryRun = false) {
   const provider = new ethers.providers.StaticJsonRpcProvider(undefined, 1);
   setGlobalAdapter(new EthersV5Adapter({ provider }));
   const market = { active: true, ruleExpiry: expiry, registered: true };
-  const read = jest
-    .spyOn(provider, "call")
-    .mockImplementation(async () =>
-      protectorAbi.encodeFunctionResult("quoteInputs", [
-        [
-          market.registered ? borrower : ethers.constants.AddressZero,
-          [
-            sellToken,
-            buyToken,
-            parseEther("1.10"),
-            parseEther("1.20"),
-            parseEther("0.12"),
-            market.ruleExpiry,
-            300,
-          ],
-          parseEther(market.active ? "1.10" : "1.11"),
-          parseEther("0.12"),
-          market.active ? pool : ethers.constants.AddressZero,
-          parseEther("0.12"),
-          92000000,
-          8400,
-          5,
-          100000000000,
-          100000000,
-          18,
-          6,
-          2,
-        ],
-      ])
-    );
+  const read = jest.spyOn(provider, "call").mockImplementation(async () =>
+    protectorAbi.encodeFunctionResult("quoteInputs", [
+      {
+        borrower: market.registered ? borrower : ethers.constants.AddressZero,
+        liquidationThresholdBps: 8400,
+        collateralDecimals: 18,
+        debtDecimals: 6,
+        flashLender: market.active ? pool : ethers.constants.AddressZero,
+        config: {
+          collateralToken: sellToken,
+          triggerHF: parseEther("1.10"),
+          debtToken: buyToken,
+          targetHF: parseEther("1.20"),
+          cap: parseEther("0.12"),
+          expiry: market.ruleExpiry,
+          maxPriceDiscountBps: 300,
+        },
+        premiumBps: 5,
+        healthFactor: parseEther(market.active ? "1.10" : "1.11"),
+        allowance: parseEther("0.12"),
+        collateralBalance: parseEther("0.12"),
+        debtAmount: 92000000,
+        collateralPrice: 100000000000,
+        debtPrice: 100000000,
+        collateralDebitBuffer: 2,
+      },
+    ])
+  );
   const quote = jest
     .spyOn(quoting, "quoteAaveProtection")
     .mockResolvedValue(quotedOrder);
