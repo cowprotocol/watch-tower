@@ -257,25 +257,34 @@ export class ChainContext {
         this.deploymentBlock,
         readBlock
       );
+      log.warn(`Re-org detected during warm-up, replaying from ${fromBlock}`);
       if (fromBlock > head.number) {
         await persistLastProcessedBlock({ context: this, block: head, log });
       }
     }
 
     while (fromBlock <= head.number) {
-      await this.indexRegistrationPages(fromBlock, head, log, rpc);
+      await this.scanRegistrationRange(fromBlock, head.number, log, rpc, head);
       fromBlock = head.number + 1;
       head = await readBlock("latest");
       metrics.blockHeightLatest.labels(network).set(head.number);
       const saved = this.registry.lastProcessedBlock;
       if (
-        saved &&
+        saved?.hash &&
         (await rpc(
           () => isReorg(provider, saved, head),
           "verify refreshed head"
         ))
       ) {
-        throw new Error("Chain head changed while warming up");
+        fromBlock = await replayStartBlock(
+          saved,
+          this.deploymentBlock,
+          readBlock
+        );
+        log.warn(`Re-org detected during warm-up, replaying from ${fromBlock}`);
+        if (fromBlock > head.number) {
+          await persistLastProcessedBlock({ context: this, block: head, log });
+        }
       }
     }
 
@@ -285,32 +294,94 @@ export class ChainContext {
       oneShot ? "Chain watcher is in sync" : "Chain watcher is warmed up"
     );
 
-    if (oneShot || head.number % this.processEveryNumBlocks === 0) {
+    if (oneShot) return;
+    if (head.number % this.processEveryNumBlocks === 0) {
       await checkForAndPlaceOrder(this, head);
     }
-    if (oneShot) return;
     return await this.subscribeToNewBlocks(head);
   }
 
-  private async indexRegistrationPages(
+  private async scanRegistrationRange(
     fromBlock: number,
-    head: providers.Block,
+    toBlock: number,
     log: LoggerWithMethods,
-    rpc: BoundedRpc
+    rpc: BoundedRpc,
+    terminalBlock?: providers.Block
   ) {
-    while (fromBlock <= head.number) {
-      const toBlock = this.pageSize
-        ? Math.min(fromBlock + this.pageSize - 1, head.number)
-        : head.number;
+    const { provider, chainId } = this;
+    const readBlock = (tag: string | number) =>
+      rpc(() => provider.getBlock(tag), `getBlock ${tag}`);
+    while (fromBlock <= toBlock) {
+      const pageEnd = this.pageSize
+        ? Math.min(fromBlock + this.pageSize - 1, toBlock)
+        : toBlock;
       const page =
-        toBlock === head.number
-          ? head
-          : await rpc(
-              () => this.provider.getBlock(toBlock),
-              `getBlock ${toBlock}`
+        pageEnd === toBlock && terminalBlock
+          ? terminalBlock
+          : await readBlock(pageEnd);
+      if (!page || page.number !== pageEnd) {
+        throw new Error(
+          `Block ${pageEnd} unavailable while scanning registrations`
+        );
+      }
+
+      const timer = metrics.processBlockDurationSeconds
+        .labels(chainId.toString())
+        .startTimer();
+      try {
+        const events = await rpc(
+          () => pollContractForEvents(fromBlock, pageEnd, this),
+          `getLogs ${fromBlock}..${pageEnd}`
+        );
+        const checkpoint = this.registry.lastProcessedBlock;
+        if (
+          checkpoint?.hash &&
+          fromBlock === checkpoint.number + 1 &&
+          (await rpc(
+            () => isReorg(provider, checkpoint, page),
+            "verify forward checkpoint"
+          ))
+        ) {
+          const replayFrom = await replayStartBlock(
+            checkpoint,
+            this.deploymentBlock,
+            readBlock
+          );
+          if (replayFrom >= fromBlock) {
+            throw new Error(
+              `Cannot rewind registration scan from block ${fromBlock}: checkpoint ${checkpoint.number} is still canonical`
             );
-      await indexRegistrationPage(this, fromBlock, page, log, rpc);
-      fromBlock = toBlock + 1;
+          }
+          fromBlock = replayFrom;
+          metrics.reorgsTotal.labels(chainId.toString()).inc();
+          metrics.reorgDepth
+            .labels(chainId.toString())
+            .set(Math.max(checkpoint.number - fromBlock + 1, 1));
+          log.warn(
+            `Re-org detected while scanning registrations, replaying from ${fromBlock}`
+          );
+          continue;
+        }
+        const canonical = await rpc(
+          () => provider.getBlock(pageEnd),
+          `verify block ${pageEnd}`
+        );
+        if (canonical?.hash !== page.hash) {
+          throw new Error(
+            `Block ${pageEnd} changed while scanning registrations`
+          );
+        }
+
+        for (const event of events) {
+          await processNewOrderEvent(this, event);
+          metrics.eventsProcessedTotal.labels(chainId.toString()).inc();
+        }
+
+        await persistLastProcessedBlock({ context: this, block: page, log });
+      } finally {
+        timer();
+      }
+      fromBlock = pageEnd + 1;
     }
   }
 
@@ -381,7 +452,13 @@ export class ChainContext {
           if (fromBlock > block.number) {
             await persistLastProcessedBlock({ context: this, block, log });
           } else {
-            await this.indexRegistrationPages(fromBlock, block, log, rpc);
+            await this.scanRegistrationRange(
+              fromBlock,
+              block.number,
+              log,
+              rpc,
+              block
+            );
           }
           if (block.number % this.processEveryNumBlocks === 0) {
             await checkForAndPlaceOrder(this, block);
@@ -517,58 +594,6 @@ type BoundedRpc = <T>(
   operation: () => Promise<T>,
   description: string
 ) => Promise<T>;
-
-async function indexRegistrationPage(
-  context: ChainContext,
-  fromBlock: number,
-  page: providers.Block,
-  log: LoggerWithMethods,
-  rpc: BoundedRpc
-) {
-  const { provider, chainId, registry } = context;
-  const timer = metrics.processBlockDurationSeconds
-    .labels(chainId.toString())
-    .startTimer();
-
-  try {
-    const events = await rpc(
-      () => pollContractForEvents(fromBlock, page.number, context),
-      `getLogs ${fromBlock}..${page.number}`
-    );
-    const checkpoint = registry.lastProcessedBlock;
-    // Replays can intentionally start at or before a displaced checkpoint.
-    if (
-      checkpoint?.hash &&
-      fromBlock === checkpoint.number + 1 &&
-      (await rpc(
-        () => isReorg(provider, checkpoint, page),
-        "verify forward checkpoint"
-      ))
-    ) {
-      throw new Error(
-        `Checkpoint block ${checkpoint.number} changed while scanning registrations`
-      );
-    }
-    const canonical = await rpc(
-      () => provider.getBlock(page.number),
-      `verify block ${page.number}`
-    );
-    if (canonical?.hash !== page.hash) {
-      throw new Error(
-        `Block ${page.number} changed while scanning registrations`
-      );
-    }
-
-    for (const event of events) {
-      await processNewOrderEvent(context, event);
-      metrics.eventsProcessedTotal.labels(chainId.toString()).inc();
-    }
-
-    await persistLastProcessedBlock({ context, block: page, log });
-  } finally {
-    timer();
-  }
-}
 
 async function replayStartBlock(
   previous: RegistryBlock,

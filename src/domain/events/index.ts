@@ -27,9 +27,15 @@ import { policy } from "../polling/filtering";
 const composableCow = ComposableCoW__factory.createInterface();
 
 export function orderRegistrationTopics(owners?: string[]) {
-  return composableCow.encodeFilterTopics("ConditionalOrderCreated", [
-    owners ?? null,
-  ]);
+  const ownerTopics = composableCow.encodeFilterTopics(
+    "ConditionalOrderCreated",
+    [owners ?? null]
+  )[1];
+  const eventTopics = [
+    composableCow.getEventTopic("ConditionalOrderCreated"),
+    composableCow.getEventTopic("MerkleRootSet"),
+  ];
+  return ownerTopics ? [eventTopics, ownerTopics] : [eventTopics];
 }
 
 /**
