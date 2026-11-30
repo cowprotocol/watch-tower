@@ -68,11 +68,8 @@ function fixture() {
   } as unknown as ChainContext;
   const submit = (deadline?: number) =>
     submitOrder(context, rule, attempt, blockTime, undefined, deadline);
-  const poll = (
-    time = blockTime,
-    canResend = async () => true,
-    deadline?: number
-  ) => pollTrackedOrder(context, attempt, time, canResend, undefined, deadline);
+  const poll = (time = blockTime, canResend = async () => true) =>
+    pollTrackedOrder(context, attempt, time, canResend);
   return { attempt, rule, write, sendOrder, getOrder, submit, poll };
 }
 
@@ -84,10 +81,9 @@ it("only repeats the saved POST after lookup returns 404 and the rule is eligibl
   expect(write.mock.invocationCallOrder[0]).toBeLessThan(
     sendOrder.mock.invocationCallOrder[0]
   );
-  expect(attempt.payload).toEqual(payload);
 
   getOrder.mockRejectedValue(apiError(404));
-  await poll(blockTime, async () => false);
+  expect(await poll(blockTime, async () => false)).toMatchObject(nextBlock);
   expect(sendOrder).toHaveBeenCalledTimes(1);
 
   expect(await poll(blockTime + 12)).toMatchObject(at(validTo));
@@ -98,10 +94,7 @@ it("only repeats the saved POST after lookup returns 404 and the rule is eligibl
   expect(getOrder.mock.invocationCallOrder[1]).toBeLessThan(
     sendOrder.mock.invocationCallOrder[1]
   );
-  expect(sendOrder.mock.calls).toEqual([
-    sendOrder.mock.calls[0],
-    sendOrder.mock.calls[0],
-  ]);
+  expect(sendOrder.mock.calls[1]).toEqual(sendOrder.mock.calls[0]);
   expect(write).toHaveBeenCalledTimes(1);
 });
 
@@ -188,7 +181,7 @@ it.each(["a mismatched response", "a rejected resend"])(
   }
 );
 
-it("honors cooldowns on POST and GET without generating another UID", async () => {
+it("honors and bounds POST/GET cooldowns without reposting", async () => {
   const { attempt, sendOrder, getOrder, submit, poll } = fixture();
   sendOrder.mockRejectedValueOnce(apiError(429, undefined, "70"));
   expect(await submit()).toMatchObject(at(blockTime + 70));
@@ -199,9 +192,6 @@ it("honors cooldowns on POST and GET without generating another UID", async () =
   expect(await poll(blockTime + 70)).toMatchObject(at(blockTime + 110));
   expect(attempt.payload).toEqual(payload);
   expect(sendOrder).toHaveBeenCalledTimes(1);
-});
-
-it("handles invalid cooldowns and caps valid ones at the lookup deadline", () => {
   expect(retryAfterEpoch(apiError(429, undefined, "-1"), blockTime)).toBe(
     blockTime + 30
   );

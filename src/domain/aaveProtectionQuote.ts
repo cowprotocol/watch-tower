@@ -39,21 +39,18 @@ type Asset = { balance: bigint; unit: bigint; price: bigint };
 type Position = {
   collateral: Asset;
   debt: Asset;
-  cap: bigint;
   target: bigint;
-  liquidationThreshold: bigint;
-  premiumBps: bigint;
-  collateralDebitBuffer: bigint;
+  collateralFactor: bigint;
 };
 
 function adjustedCollateralAfterDebit(
-  { collateral, liquidationThreshold }: Position,
+  { collateral, collateralFactor }: Position,
   collateralDebit: bigint
 ) {
   const collateralValue =
     ((collateral.balance - collateralDebit) * collateral.price) /
     collateral.unit;
-  return (collateralValue * liquidationThreshold) / BPS;
+  return (collateralValue * collateralFactor) / BPS;
 }
 
 function healthAfterRepayment(
@@ -87,89 +84,86 @@ function minimumHealthProceeds(position: Position, collateralDebit: bigint) {
 
 // Flash-loan sizing
 
-function estimateCollateralDebit(
-  { premiumBps, collateralDebitBuffer }: Position,
+export function estimateCollateralDebit(
+  { flashLoanFeeBps, collateralDebitBuffer }: AaveQuoteInputs,
   principal: bigint
 ) {
-  return ceilDiv(principal * (BPS + premiumBps), BPS) + collateralDebitBuffer;
+  return (
+    ceilDiv(principal * (BPS + flashLoanFeeBps.toBigInt()), BPS) +
+    collateralDebitBuffer.toBigInt()
+  );
 }
 
-function maxPrincipalForDebit(
-  { premiumBps, collateralDebitBuffer }: Position,
-  collateralBudget: bigint
+export function fitsCollateralBudget(
+  { allowance, collateralBalance }: AaveQuoteInputs,
+  debit: bigint
 ) {
-  const headroom = collateralBudget - collateralDebitBuffer;
-  return headroom > 0n ? (headroom * BPS) / (BPS + premiumBps) : 0n;
+  // The borrower sets the spending limit with their collateral approval.
+  return allowance.gte(debit) && collateralBalance.gte(debit);
 }
 
-function sizeFlashLoan(position: Position, priceAfterDiscountBps: bigint) {
-  const { collateral, debt, cap } = position;
-  // The borrower approves the cap at setup. The UI can suggest enough to reach the target
-  // at the price floor, with room for fees, premium, and rounding.
-  // The quote only uses the smaller of that cap and supplied collateral, all-in.
-  // The protector requires allowance covering the cap and checks actual spend on-chain.
-  const collateralBudget = cap < collateral.balance ? cap : collateral.balance;
-  const maxPrincipal = maxPrincipalForDebit(position, collateralBudget);
-  if (maxPrincipal <= 0n) {
-    throw new Error("Aave collateral budget is too small to quote");
-  }
-
-  if (healthAfterRepayment(position, 0n, 0n) >= position.target) {
+function sizeFlashLoan(
+  position: Position,
+  inputs: AaveQuoteInputs,
+  priceAfterDiscountBps: bigint
+) {
+  const { collateral, debt } = position;
+  const debtValue = ceilDiv(debt.balance * debt.price, debt.unit);
+  const adjustedCollateral =
+    adjustedCollateralAfterDebit(position, 0n) * HEALTH_FACTOR_UNIT;
+  if (adjustedCollateral >= position.target * debtValue) {
     throw new Error(
       "The latest Aave collateral factor already meets the target. Refresh the position collateral configuration before selling."
     );
   }
 
   const target = position.target + QUOTE_TO_FILL_HF_MARGIN;
-  const collateralValue =
-    (collateral.balance * collateral.price) / collateral.unit;
-  const debtValue = ceilDiv(debt.balance * debt.price, debt.unit);
-  const liquidationThreshold =
-    position.liquidationThreshold * HEALTH_FACTOR_UNIT;
+  const collateralFactor = position.collateralFactor * HEALTH_FACTOR_UNIT;
+  const loanRateBps = BPS + inputs.flashLoanFeeBps.toBigInt();
+  const debitBuffer = inputs.collateralDebitBuffer.toBigInt();
+  const deficit =
+    (target * debtValue - adjustedCollateral) * BPS * collateral.unit;
 
-  // Solve LT * (collateral value - sale value) >= target * (debt value - net sale value).
-  const floorImprovement =
-    target * priceAfterDiscountBps - liquidationThreshold;
-  const improvement =
-    floorImprovement > 0n
-      ? floorImprovement
-      : target * BPS - liquidationThreshold;
-  if (improvement <= 0n) {
-    throw new Error(
-      "Aave target health factor is unreachable even at the Aave oracle price"
+  const floorImprovement = target * priceAfterDiscountBps - collateralFactor;
+  let principal: bigint;
+  if (floorImprovement > 0n) {
+    // The price floor is based on the full collateral debit.
+    const requiredDebit = ceilDiv(deficit, floorImprovement * collateral.price);
+    const headroom = requiredDebit - debitBuffer - ONE;
+    principal = headroom > 0n ? (headroom * BPS) / loanRateBps + ONE : ONE;
+  } else {
+    // At the oracle price, the principal earns proceeds and the full debit
+    // reduces collateral. Allow one extra unit for rounding up the premium.
+    const oracleImprovement =
+      target * BPS * BPS - collateralFactor * loanRateBps;
+    if (oracleImprovement <= 0n) {
+      throw new Error(
+        "Aave target health factor is unreachable even at the Aave oracle price"
+      );
+    }
+    const roundingCost =
+      collateralFactor * (debitBuffer + ONE) * collateral.price;
+    principal = ceilDiv(
+      (deficit + roundingCost) * BPS,
+      oracleImprovement * collateral.price
     );
   }
-  const deficit =
-    target * debtValue * BPS - collateralValue * liquidationThreshold;
-  const requiredDebit = ceilDiv(
-    deficit * collateral.unit,
-    improvement * collateral.price
-  );
-  const floorPrincipal =
-    maxPrincipalForDebit(position, requiredDebit - ONE) + ONE;
-  const candidate =
-    floorPrincipal < maxPrincipal ? floorPrincipal : maxPrincipal;
 
-  // A live quote can beat the floor. Use the oracle price to check whether
-  // the candidate, or the cap, can plausibly reach the target.
-  const canReachTarget = (principal: bigint) => {
-    const referenceProceeds =
-      (principal * collateral.price * debt.unit) /
-      (collateral.unit * debt.price);
-    return (
-      referenceProceeds >=
-      minimumHealthProceeds(
-        position,
-        estimateCollateralDebit(position, principal)
-      )
+  const collateralBudget = inputs.allowance.lt(inputs.collateralBalance)
+    ? inputs.allowance.toBigInt()
+    : inputs.collateralBalance.toBigInt();
+  const availableForPrincipal = collateralBudget - debitBuffer;
+  const maxPrincipal =
+    availableForPrincipal > 0n
+      ? (availableForPrincipal * BPS) / loanRateBps
+      : 0n;
+  if (maxPrincipal === 0n) {
+    throw new Error(
+      "Aave collateral approval or supply cannot cover the target"
     );
-  };
-  if (canReachTarget(candidate)) return candidate;
-  if (candidate < maxPrincipal && canReachTarget(maxPrincipal))
-    return maxPrincipal;
-  throw new Error(
-    "Aave target health factor is unreachable even at the Aave oracle price"
-  );
+  }
+  if (principal > maxPrincipal) principal = maxPrincipal;
+  return { principal, debit: estimateCollateralDebit(inputs, principal) };
 }
 
 // CoW quote and position checks
@@ -178,7 +172,7 @@ export async function quoteAaveProtection(
   api: Pick<OrderBookApi, "getQuote">,
   protector: string,
   validTo: number,
-  ruleId: string,
+  setupId: string,
   inputs: AaveQuoteInputs,
   timeoutMs = AAVE_ORDERBOOK_TIMEOUT_MS
 ) {
@@ -187,33 +181,27 @@ export async function quoteAaveProtection(
     collateral: {
       balance: inputs.collateralBalance.toBigInt(),
       unit: tokenUnit(inputs.collateralDecimals),
-      price: inputs.collateralPrice.toBigInt(),
+      price: inputs.collateralOraclePrice.toBigInt(),
     },
     debt: {
       balance: inputs.debtAmount.toBigInt(),
       unit: tokenUnit(inputs.debtDecimals),
-      price: inputs.debtPrice.toBigInt(),
+      price: inputs.debtOraclePrice.toBigInt(),
     },
-    cap: config.cap.toBigInt(),
     target: config.targetHF.toBigInt(),
-    liquidationThreshold: BigInt(inputs.liquidationThresholdBps),
-    premiumBps: inputs.premiumBps.toBigInt(),
-    collateralDebitBuffer: inputs.collateralDebitBuffer.toBigInt(),
+    collateralFactor: BigInt(inputs.collateralFactorBps),
   };
 
   const { collateral, debt } = position;
   if (collateral.price <= 0n || debt.price <= 0n)
     throw new Error("Invalid Aave oracle price");
-  const maxDiscount = BigInt(config.maxPriceDiscountBps);
+  const maxDiscount = BigInt(config.maxOraclePriceDiscountBps);
   if (maxDiscount >= BPS) throw new Error("Invalid Aave oracle discount");
   const priceAfterDiscountBps = BPS - maxDiscount;
 
   // Convert collateral base units into debt-token base units at the price floor.
-  const flashLoanPrincipal = sizeFlashLoan(position, priceAfterDiscountBps);
-  const estimatedCollateralDebit = estimateCollateralDebit(
-    position,
-    flashLoanPrincipal
-  );
+  const { principal: flashLoanPrincipal, debit: estimatedCollateralDebit } =
+    sizeFlashLoan(position, inputs, priceAfterDiscountBps);
   const minimumOracleProceeds = ceilDiv(
     estimatedCollateralDebit *
       collateral.price *
@@ -223,7 +211,7 @@ export async function quoteAaveProtection(
   );
   const sellAmountBeforeFee = flashLoanPrincipal.toString();
 
-  const ruleTag = `aave-rule-${ruleId.toLowerCase()}`;
+  const ruleTag = `aave-rule-${setupId.toLowerCase()}`;
   // Solvers use the flashloan metadata to borrow the sell token for settlement.
   const {
     metadata: { utm, ...metadata },
@@ -293,7 +281,7 @@ export async function quoteAaveProtection(
   }
 
   if (quotedProceeds < minimumOracleProceeds) {
-    const discountPercent = bpsToPercentage(config.maxPriceDiscountBps);
+    const discountPercent = bpsToPercentage(config.maxOraclePriceDiscountBps);
     return {
       reason: `quote is more than ${discountPercent}% below the Aave oracle price after fees`,
     };
