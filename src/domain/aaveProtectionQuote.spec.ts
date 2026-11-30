@@ -31,30 +31,30 @@ function inputs(
   return abi.decodeFunctionResult(
     "quoteInputs",
     abi.encodeFunctionResult("quoteInputs", [
-      [
-        hexZeroPad("0x05", 20),
-        [
-          collateral,
-          debt,
-          parseEther("1.10"),
-          parseEther("1.20"),
-          parseEther(cap),
+      {
+        borrower: hexZeroPad("0x05", 20),
+        liquidationThresholdBps: liquidationThreshold,
+        collateralDecimals: 18,
+        debtDecimals: 6,
+        flashLender: pool,
+        config: {
+          collateralToken: collateral,
+          triggerHF: parseEther("1.10"),
+          debtToken: debt,
+          targetHF: parseEther("1.20"),
+          cap: parseEther(cap),
           expiry,
-          maxDiscount,
-        ],
-        parseEther("1.10"),
-        parseEther(cap),
-        pool,
-        parseEther("0.12"),
-        parseUnits("92", 6),
-        liquidationThreshold,
+          maxPriceDiscountBps: maxDiscount,
+        },
         premiumBps,
-        parseUnits("1000", 8),
-        parseUnits("1", 8),
-        18,
-        6,
+        healthFactor: parseEther("1.10"),
+        allowance: parseEther(cap),
+        collateralBalance: parseEther("0.12"),
+        debtAmount: parseUnits("92", 6),
+        collateralPrice: parseUnits("1000", 8),
+        debtPrice: parseUnits("1", 8),
         collateralDebitBuffer,
-      ],
+      },
     ])
   )[0];
 }
