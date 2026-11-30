@@ -17,17 +17,17 @@ import type { ChainContext } from "../../services";
 import { RPC_TIMEOUT_MS, isAaveProtectionOwner } from "../../services/chain";
 import { AavePositionProtector__factory, ConditionalOrder } from "../../types";
 import { TimeoutError, getLogger, withTimeout } from "../../utils";
-import { HEALTH_FACTOR_UNIT } from "../../utils/units";
 
 import {
   AAVE_ORDER_VALIDITY_SECONDS,
   AAVE_ORDERBOOK_TIMEOUT_MS,
+  estimateCollateralDebit,
+  fitsCollateralBudget,
   quoteAaveProtection,
   type AaveQuoteInputs,
 } from "../aaveProtectionQuote";
 
 import {
-  MIN_ORDER_VALIDITY_SECONDS,
   apiErrorReason,
   pollTrackedOrder,
   retry,
@@ -36,8 +36,6 @@ import {
   stop,
   submitOrder,
 } from "./aaveOrderAttempt";
-
-const { AddressZero } = ethers.constants;
 
 function requestTimeout(deadline: number) {
   const timeLeft = deadline - Date.now();
@@ -59,7 +57,7 @@ async function prepareOrder(
   { contract, orderBookApi }: ChainContext,
   owner: string,
   params: ConditionalOrder["params"],
-  ruleId: string,
+  setupId: string,
   inputs: AaveQuoteInputs,
   blockNumber: number,
   validTo: number,
@@ -69,7 +67,7 @@ async function prepareOrder(
     orderBookApi,
     owner,
     validTo,
-    ruleId,
+    setupId,
     inputs,
     requestTimeout(deadline)
   );
@@ -127,25 +125,6 @@ async function prepareOrder(
   return { payload, quote };
 }
 
-function ineligibleReason({
-  config,
-  healthFactor,
-  debtAmount,
-  allowance,
-}: AaveQuoteInputs) {
-  if (debtAmount.isZero())
-    return "Aave position is outside the supported collateral, debt or mode";
-  if (
-    healthFactor.toBigInt() <= HEALTH_FACTOR_UNIT ||
-    healthFactor.gt(config.triggerHF)
-  ) {
-    return "Aave health factor is outside the trigger range";
-  }
-  if (allowance.lt(config.cap))
-    return "Aave collateral allowance is below the cap";
-  return "Aave quote inputs are unavailable";
-}
-
 export async function pollAaveProtection(
   context: ChainContext,
   owner: string,
@@ -165,12 +144,12 @@ export async function pollAaveProtection(
     const deadline =
       Date.now() +
       Math.min(RPC_TIMEOUT_MS, (context.watchdogTimeout * 1000) / 2);
-    const ruleId = ethers.utils.hexlify(params.staticInput);
+    const setupId = ethers.utils.hexlify(params.staticInput);
     if (
       conditionalOrder.composableCow.toLowerCase() !==
         context.contract.address.toLowerCase() ||
       conditionalOrder.proof !== null ||
-      !ethers.utils.isHexString(ruleId, 32)
+      !ethers.utils.isHexString(setupId, 32)
     ) {
       return stop(
         "Aave protection requires its single ComposableCoW registration"
@@ -181,17 +160,18 @@ export async function pollAaveProtection(
       owner,
       context.provider
     );
+    let snapshot: Promise<AaveQuoteInputs> | undefined;
     const readQuoteInputs = () => {
-      const timeout = requestTimeout(deadline);
-      return withTimeout(
-        protector.quoteInputs(ruleId, { blockTag: blockNumber }),
-        timeout,
-        "Aave quote inputs"
-      );
+      if (!snapshot) {
+        const timeout = requestTimeout(deadline);
+        snapshot = withTimeout(
+          protector.quoteInputs(setupId, { blockTag: blockNumber }),
+          timeout,
+          "Aave quote inputs"
+        );
+      }
+      return snapshot;
     };
-    const isActive = ({ borrower, config }: AaveQuoteInputs) =>
-      borrower !== AddressZero &&
-      (config.expiry === 0 || config.expiry > blockTimestamp);
 
     // Recover the saved UID first. A fresh quote can produce a different order.
     const tracked = context.dryRun
@@ -203,8 +183,17 @@ export async function pollAaveProtection(
         tracked,
         blockTimestamp,
         async () => {
+          const payload = tracked.payload;
+          if (!payload) return false;
           const inputs = await readQuoteInputs();
-          return isActive(inputs) && inputs.flashLender !== AddressZero;
+          return (
+            inputs.active &&
+            inputs.canQuote &&
+            fitsCollateralBudget(
+              inputs,
+              estimateCollateralDebit(inputs, BigInt(payload.sellAmount))
+            )
+          );
         },
         metricLabels,
         deadline
@@ -212,7 +201,7 @@ export async function pollAaveProtection(
       if (result.result !== PollResultCode.DONT_TRY_AGAIN) return result;
 
       const inputs = await readQuoteInputs();
-      if (!isActive(inputs) || inputs.config.expiry !== 0) return result;
+      if (!inputs.active) return result;
       // An orderbook status alone does not rule out a fill on-chain.
       if (blockTimestamp <= tracked.validTo)
         return retryAt(
@@ -227,24 +216,15 @@ export async function pollAaveProtection(
     }
 
     const inputs = await readQuoteInputs();
-    if (!isActive(inputs))
-      return stop(`Aave rule ${ruleId} is no longer active`);
-    const { borrower, config, healthFactor } = inputs;
-    const orderDeadline = blockTimestamp + AAVE_ORDER_VALIDITY_SECONDS;
-    const validTo = config.expiry
-      ? Math.min(orderDeadline, config.expiry)
-      : orderDeadline;
-    if (validTo - blockTimestamp <= MIN_ORDER_VALIDITY_SECONDS) {
-      return stop("Aave rule will expire before a CoW order can remain valid");
-    }
-    if (inputs.flashLender === AddressZero)
-      return retry(ineligibleReason(inputs));
+    if (!inputs.active) return stop(`Aave rule ${setupId} is no longer active`);
+    if (!inputs.canQuote) return retry("Aave position is waiting for a quote");
+    const validTo = blockTimestamp + AAVE_ORDER_VALIDITY_SECONDS;
 
     const prepared = await prepareOrder(
       context,
       protector.address,
       params,
-      ruleId,
+      setupId,
       inputs,
       blockNumber,
       validTo,
@@ -262,10 +242,9 @@ export async function pollAaveProtection(
       "Aave protectable position",
       JSON.stringify({
         uid,
-        borrower,
-        ruleId,
-        healthFactor: ethers.utils.formatEther(healthFactor),
-        targetHealthFactor: ethers.utils.formatEther(config.targetHF),
+        protector: owner,
+        setupId,
+        targetHealthFactor: ethers.utils.formatEther(inputs.config.targetHF),
         projectedHealthFactor: ethers.utils.formatEther(
           quote.projectedHealthFactor
         ),

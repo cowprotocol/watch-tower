@@ -33,16 +33,15 @@ const { hexZeroPad, id, parseEther } = ethers.utils;
 const composableCow = hexZeroPad("0x01", 20);
 const protector = hexZeroPad("0x02", 20);
 const handler = hexZeroPad("0x03", 20);
-const borrower = hexZeroPad("0x04", 20);
 const pool = hexZeroPad("0x05", 20);
 const sellToken = hexZeroPad("0x06", 20);
 const buyToken = hexZeroPad("0x07", 20);
 const now = 1_795_433_000;
-const expiry = now + 250;
-const ruleId = id("protection rule");
+const expiry = now + quoting.AAVE_ORDER_VALIDITY_SECONDS;
+const setupId = id("protection rule");
 // The quote tests cover the flash-loan document. Here it must pass through unchanged.
 const appDataSuffix = '}},"version":"1.5.0"}';
-const appData = `{"metadata":{"utm":{"utmContent":"aave-rule-${ruleId}"${appDataSuffix}`;
+const appData = `{"metadata":{"utm":{"utmContent":"aave-rule-${setupId}"${appDataSuffix}`;
 const order = {
   sellToken,
   buyToken,
@@ -67,7 +66,7 @@ const signedOrder = {
 const params = {
   handler,
   salt: ethers.constants.HashZero,
-  staticInput: ruleId,
+  staticInput: setupId,
 };
 const protectorAbi = AavePositionProtector__factory.createInterface();
 const cowAbi = ComposableCoW__factory.createInterface();
@@ -94,31 +93,32 @@ async function fixture(dryRun = false) {
   const clock = jest.spyOn(Date, "now").mockReturnValue(now * 1000);
   const provider = new ethers.providers.StaticJsonRpcProvider(undefined, 1);
   setGlobalAdapter(new EthersV5Adapter({ provider }));
-  const market = { active: true, ruleExpiry: expiry, registered: true };
+  const market = {
+    active: true,
+    canQuote: true,
+    allowance: parseEther("0.12"),
+    collateralBalance: parseEther("0.12"),
+  };
   const read = jest.spyOn(provider, "call").mockImplementation(async () =>
     protectorAbi.encodeFunctionResult("quoteInputs", [
       {
-        borrower: market.registered ? borrower : ethers.constants.AddressZero,
-        liquidationThresholdBps: 8400,
+        ...market,
+        collateralFactorBps: 8400,
         collateralDecimals: 18,
         debtDecimals: 6,
-        flashLender: market.active ? pool : ethers.constants.AddressZero,
+        flashLender: pool,
         config: {
+          market: pool,
           collateralToken: sellToken,
           triggerHF: parseEther("1.10"),
           debtToken: buyToken,
           targetHF: parseEther("1.20"),
-          cap: parseEther("0.12"),
-          expiry: market.ruleExpiry,
-          maxPriceDiscountBps: 300,
+          maxOraclePriceDiscountBps: 300,
         },
-        premiumBps: 5,
-        healthFactor: parseEther(market.active ? "1.10" : "1.11"),
-        allowance: parseEther("0.12"),
-        collateralBalance: parseEther("0.12"),
+        flashLoanFeeBps: 5,
         debtAmount: 92000000,
-        collateralPrice: 100000000000,
-        debtPrice: 100000000,
+        collateralOraclePrice: 100000000000,
+        debtOraclePrice: 100000000,
         collateralDebitBuffer: 2,
       },
     ])
@@ -199,21 +199,67 @@ afterEach(async () => {
   databaseDir = undefined;
 });
 
+it("accepts only an approved single Aave registration from the canonical registry", async () => {
+  const demo = await fixture();
+  const { context } = demo;
+  context.registry.ownerOrders.clear();
+
+  const register = (owner: string, address: string) => {
+    const event = cowAbi.encodeEventLog(
+      cowAbi.getEvent("ConditionalOrderCreated"),
+      [owner, params]
+    );
+    return processNewOrderEvent(context, {
+      ...event,
+      address,
+      transactionHash: id("registration"),
+      blockNumber: 101,
+    } as ConditionalOrderCreatedEvent);
+  };
+
+  await register(protector, hexZeroPad("0x08", 20));
+  await register(hexZeroPad("0x09", 20), composableCow);
+
+  const leaf = ethers.utils.defaultAbiCoder.encode(
+    ["bytes32[]", "tuple(address handler, bytes32 salt, bytes staticInput)"],
+    [[], params]
+  );
+  const merkle = cowAbi.encodeEventLog(cowAbi.getEvent("MerkleRootSet"), [
+    protector,
+    id("root"),
+    {
+      location: 1,
+      data: ethers.utils.defaultAbiCoder.encode(["bytes[]"], [[leaf]]),
+    },
+  ]);
+  await processNewOrderEvent(context, {
+    ...merkle,
+    address: composableCow,
+    transactionHash: id("root registration"),
+    blockNumber: 101,
+  } as ethers.providers.Log);
+
+  expect(context.registry.ownerOrders.size).toBe(0);
+  await register(protector, composableCow);
+  expect(context.registry.ownerOrders.size).toBe(1);
+});
+
 it("discovers the rule, waits above its trigger and submits one signed order", async () => {
   const demo = await fixture();
   expect(demo.context.registry.numOrders).toBe(1);
-  demo.market.active = false;
+  demo.market.canQuote = false;
   await demo.poll();
   expect(demo.quote).not.toHaveBeenCalled();
 
-  demo.market.active = true;
-  await demo.poll(1);
+  demo.market.canQuote = true;
+  await demo.poll(1, now);
   await demo.poll(2);
   expect(demo.quote).toHaveBeenCalledTimes(1);
+  expect(demo.read).toHaveBeenCalledTimes(2);
   expect(demo.read).toHaveBeenLastCalledWith(
     expect.objectContaining({
       to: protector,
-      data: protectorAbi.encodeFunctionData("quoteInputs", [ruleId]),
+      data: protectorAbi.encodeFunctionData("quoteInputs", [setupId]),
     }),
     101
   );
@@ -246,7 +292,8 @@ it("discovers the rule, waits above its trigger and submits one signed order", a
     uid,
     status: ApiOrderStatus.FULFILLED,
   });
-  await demo.poll(21);
+  demo.market.active = false;
+  await demo.poll(26);
   expect(demo.getOrder).toHaveBeenCalledTimes(1);
   expect(demo.context.registry.numOrders).toBe(0);
   expect(demo.sendOrder).toHaveBeenCalledTimes(1);
@@ -281,13 +328,37 @@ it("loads an uncertain attempt and retries the same UID and payload", async () =
   ]);
   expect(demo.quote).toHaveBeenCalledTimes(1);
   expect(demo.sign).toHaveBeenCalledTimes(1);
+  expect(demo.read).toHaveBeenCalledTimes(2);
 });
+
+it.each([
+  { active: false },
+  { allowance: parseEther("0.03001") },
+  { collateralBalance: parseEther("0.03001") },
+])(
+  "keeps looking up the UID when fresh state no longer allows a resend",
+  async (state) => {
+    const demo = await fixture();
+    demo.sendOrder.mockRejectedValueOnce(new TimeoutError("Aave POST", 1));
+    await demo.poll();
+    demo.getOrder.mockRejectedValue(
+      new OrderBookApiError(new Response(null, { status: 404 }), {})
+    );
+    Object.assign(demo.market, state);
+    await demo.poll(1);
+
+    expect(demo.getOrder).toHaveBeenCalledWith(uid, expect.anything());
+    expect(demo.attempt).toMatchObject({ uid, state: "pending" });
+    expect(demo.sendOrder).toHaveBeenCalledTimes(1);
+    expect(demo.quote).toHaveBeenCalledTimes(1);
+    expect(demo.read).toHaveBeenCalledTimes(2);
+  }
+);
 
 it.each([true, false])(
   "checks the standing rule before replacing an expired attempt (registered: %s)",
   async (registered) => {
     const demo = await fixture();
-    demo.market.ruleExpiry = 0;
     const firstValidTo = now + quoting.AAVE_ORDER_VALIDITY_SECONDS;
     const mockOrder = (validTo: number) => {
       const terms = { ...order, validTo };
@@ -313,7 +384,7 @@ it.each([true, false])(
     expect(demo.attempt?.uid).toBe(oldUid);
     expect(demo.sendOrder).toHaveBeenCalledTimes(1);
 
-    demo.market.registered = registered;
+    demo.market.active = registered;
     await demo.poll(2, firstValidTo + 31);
     expect(demo.attempt).toBeUndefined();
     expect(demo.context.registry.numOrders).toBe(registered ? 1 : 0);
@@ -360,7 +431,7 @@ it("leaves a rule watched when it becomes too late to post the quote", async () 
     demo.clock.mockReturnValue((expiry - 59) * 1000);
     return { order: signedOrder, signature };
   });
-  await demo.poll(0, expiry - 65);
+  await demo.poll();
   expect(demo.sign).toHaveBeenCalledTimes(1);
   expect(demo.sendOrder).not.toHaveBeenCalled();
   expect(demo.attempt).toBeUndefined();
