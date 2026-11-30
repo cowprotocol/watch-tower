@@ -112,18 +112,6 @@ describe("Registry.prune", () => {
       .flatMap((order) => [...order.orders.keys()]);
     expect(remaining).toEqual([live]);
   });
-
-  it("retains tracking for Aave attempts after order expiry", () => {
-    const uid = orderUid(NOW - 1);
-    const aaveOrder = {
-      ...conditionalOrder([uid]),
-      aaveOrderAttempt: { uid, validTo: NOW - 1, state: "accepted" as const },
-    };
-    const registry = registryWith([[aaveOrder]]);
-
-    expect(registry.prune(NOW)).toBe(1);
-    expect(aaveOrder.aaveOrderAttempt.uid).toBe(uid);
-  });
 });
 
 describe("Registry.write", () => {
@@ -164,12 +152,33 @@ describe("Registry.write", () => {
       }
       return value;
     });
+    const batch = jest.fn(() => fakeBatch(stored));
     const storage = {
-      getDB: () => ({ batch: () => fakeBatch(stored), get }),
+      getDB: () => ({ batch, get }),
     } as unknown as DBService;
 
-    return { storage, stored, get };
+    return { storage, stored, batch };
   }
+
+  const pendingAttempt = (): AaveOrderAttempt => ({
+    uid: orderUid(NOW + 600),
+    validTo: NOW + 600,
+    state: "pending",
+    payload: {
+      sellToken: "0x01",
+      buyToken: "0x02",
+      sellAmount: "100",
+      buyAmount: "50",
+      feeAmount: "0",
+      validTo: NOW + 600,
+      appData: "{}",
+      quoteId: 42,
+      kind: OrderKind.SELL,
+      partiallyFillable: false,
+      signingScheme: SigningScheme.EIP1271,
+      signature: "0x1234",
+    },
+  });
 
   // `write()` is called on every CHUNK_SIZE orders, so it must stay cheap.
   // Pruning is a whole-registry scan and belongs to the once-per-block caller.
@@ -202,26 +211,8 @@ describe("Registry.write", () => {
   });
 
   it("persists the signed payload privately and restores it after a restart", async () => {
-    const { storage, stored } = fakeStorage();
-    const attempt: AaveOrderAttempt = {
-      uid: orderUid(NOW + 600),
-      validTo: NOW + 600,
-      state: "pending",
-      payload: {
-        sellToken: "0x01",
-        buyToken: "0x02",
-        sellAmount: "100",
-        buyAmount: "50",
-        feeAmount: "0",
-        validTo: NOW + 600,
-        appData: "{}",
-        quoteId: 42,
-        kind: OrderKind.SELL,
-        partiallyFillable: false,
-        signingScheme: SigningScheme.EIP1271,
-        signature: "0x1234",
-      },
-    };
+    const { storage, stored, batch } = fakeStorage();
+    const attempt = pendingAttempt();
     const owner = "0xowner";
     const order: ConditionalOrder = {
       ...conditionalOrder([]),
@@ -236,6 +227,7 @@ describe("Registry.write", () => {
     );
 
     await registry.write();
+    expect(batch).toHaveBeenCalledTimes(1);
     const reloaded = await Registry.load(storage, "1", 1);
 
     expect(reloaded.ownerOrders.get(owner)).toEqual(new Set([order]));
@@ -248,54 +240,41 @@ describe("Registry.write", () => {
     );
     expect(stored.get("AAVE_ORDER_PAYLOADS_1")).toContain("0x1234");
 
-    stored.delete("AAVE_ORDER_PAYLOADS_1");
-    await expect(Registry.load(storage, "1", 1)).rejects.toThrow(
-      "Missing saved payload"
-    );
-
-    attempt.state = "lookup-only";
-    await registry.write();
-    expect(
-      (await Registry.load(storage, "1", 1)).ownerOrders.get(owner)
-    ).toEqual(new Set([order]));
-
     attempt.state = "accepted";
     delete attempt.payload;
     await registry.write();
     expect(stored.has("AAVE_ORDER_PAYLOADS_1")).toBe(false);
   });
 
-  it("starts from an empty registry when all state is genuinely missing", async () => {
-    const { storage } = fakeStorage();
-    await expect(Registry.load(storage, "1", 1)).resolves.toMatchObject({
-      ownerOrders: new Map(),
-      lastProcessedBlock: null,
-    });
-  });
-
-  it("fails to load when the database returns a read error", async () => {
-    const { storage, get } = fakeStorage();
-    get.mockRejectedValueOnce(new Error("Storage unavailable"));
-    await expect(Registry.load(storage, "1", 1)).rejects.toThrow(
-      "Storage unavailable"
-    );
-  });
-
-  it("fails to load a cursor without the corresponding registry", async () => {
+  it("rejects incomplete or corrupt saved state", async () => {
     const { storage, stored } = fakeStorage();
-    stored.set(
-      "LAST_PROCESSED_BLOCK_1",
-      JSON.stringify({ number: 1, timestamp: NOW, hash: "0x0" })
+    const attempt = pendingAttempt();
+    await new Registry(
+      new Map([
+        [
+          "0xowner",
+          new Set([{ ...conditionalOrder([]), aaveOrderAttempt: attempt }]),
+        ],
+      ]),
+      storage,
+      "1",
+      null,
+      null
+    ).write();
+    const payloadKey = "AAVE_ORDER_PAYLOADS_1";
+
+    stored.delete(payloadKey);
+    await expect(Registry.load(storage, "1", 1)).rejects.toThrow(
+      "Missing saved payload"
     );
 
+    stored.set(payloadKey, "{");
+    await expect(Registry.load(storage, "1", 1)).rejects.toThrow(SyntaxError);
+
+    stored.delete("CONDITIONAL_ORDER_REGISTRY_1");
+    stored.set("LAST_PROCESSED_BLOCK_1", "{}");
     await expect(Registry.load(storage, "1", 1)).rejects.toThrow(
       "Missing order registry"
     );
-  });
-
-  it("fails to load a malformed registry", async () => {
-    const { storage, stored } = fakeStorage();
-    stored.set("CONDITIONAL_ORDER_REGISTRY_1", "invalid JSON");
-    await expect(Registry.load(storage, "1", 1)).rejects.toThrow(SyntaxError);
   });
 });

@@ -114,7 +114,6 @@ export class ChainContext {
   readonly dryRun: boolean;
   readonly watchdogTimeout: number;
   readonly addresses?: string[];
-  readonly aaveProtectionHandler?: string;
   readonly processEveryNumBlocks: number;
 
   private sync: ChainSync;
@@ -611,16 +610,7 @@ async function replayStartBlock(
   return deploymentBlock;
 }
 
-export function isAaveProtectionOwner(
-  { addresses, filterPolicy }: Pick<ChainContext, "addresses" | "filterPolicy">,
-  owner: string
-): boolean {
-  return addresses
-    ? addresses.some((address) => address.toLowerCase() === owner.toLowerCase())
-    : filterPolicy?.acceptsOwner(owner) === true;
-}
-
-export async function pollContractForEvents(
+async function pollContractForEvents(
   fromBlock: number,
   toBlock: number,
   { provider, addresses }: Pick<ChainContext, "provider" | "addresses">
