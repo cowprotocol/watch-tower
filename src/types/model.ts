@@ -335,7 +335,22 @@ export class Registry {
   }
 
   public async write(): Promise<void> {
-    const { orders, payloads } = this.serializeOrders();
+    const payloads: Record<string, OrderCreation> = {};
+    let hasPendingPayload = false;
+    const orders = JSON.stringify(this.ownerOrders, (key, value) => {
+      if (key === "aaveOrderAttempt" && value) {
+        const { uid, validTo, state, payload }: AaveOrderAttempt = value;
+        if (state === "pending") {
+          if (!payload) {
+            throw new Error(`Missing payload for pending Aave order ${uid}`);
+          }
+          payloads[uid] = payload;
+          hasPendingPayload = true;
+        }
+        return { uid, validTo, state };
+      }
+      return replacer(key, value);
+    });
     const batch = this.storage
       .getDB()
       .batch()
@@ -359,7 +374,7 @@ export class Registry {
       AAVE_ORDER_PAYLOADS_STORAGE_KEY,
       this.network
     );
-    if (Object.keys(payloads).length) {
+    if (hasPendingPayload) {
       batch.put(payloadKey, JSON.stringify(payloads));
     } else {
       batch.del(payloadKey);
@@ -397,22 +412,6 @@ export class Registry {
         this.lastNotifiedError ? ":lastError_" + this.lastNotifiedError : ""
       } DB persisted`
     );
-  }
-
-  private serializeOrders() {
-    const payloads: Record<string, OrderCreation> = {};
-    const orders = JSON.stringify(this.ownerOrders, (key, value) => {
-      if (key === "aaveOrderAttempt" && value) {
-        const { uid, validTo, state, payload }: AaveOrderAttempt = value;
-        if (state === "pending" && !payload) {
-          throw new Error(`Missing payload for pending Aave order ${uid}`);
-        }
-        if (payload) payloads[uid] = payload;
-        return { uid, validTo, state };
-      }
-      return replacer(key, value);
-    });
-    return { orders, payloads };
   }
 }
 
@@ -507,8 +506,6 @@ async function restoreAavePayloads(
   if (!payloads || typeof payloads !== "object" || Array.isArray(payloads)) {
     throw new Error(`Invalid saved Aave payloads for network ${network}`);
   }
-  const pending = new Map(Object.entries(payloads));
-
   for (const orders of ownerOrders.values()) {
     for (const { aaveOrderAttempt: attempt } of orders) {
       if (!attempt) continue;
@@ -519,25 +516,22 @@ async function restoreAavePayloads(
       ) {
         throw new Error(`Unsupported saved state for Aave order ${uid}`);
       }
-      const payload = pending.get(uid);
+      const payload = payloads[uid];
       if (state === "pending" && !payload) {
         throw new Error(`Missing saved payload for Aave order ${uid}`);
       }
       if (payload) {
         if (
-          state === "accepted" ||
+          state !== "pending" ||
           payload.validTo !== validTo ||
           typeof payload.signature !== "string"
         ) {
           throw new Error(`Invalid saved payload for Aave order ${uid}`);
         }
         attempt.payload = payload;
-        pending.delete(uid);
       }
     }
   }
-  if (pending.size > 0)
-    throw new Error(`Untracked Aave payloads for network ${network}`);
 }
 
 function parseConditionalOrders(

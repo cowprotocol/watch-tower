@@ -1,14 +1,15 @@
 [
   {
-    "inputs": [{ "name": "ruleId", "type": "bytes32" }],
+    "inputs": [{ "name": "setupId", "type": "bytes32" }],
     "name": "quoteInputs",
     "outputs": [
       {
         "name": "inputs",
         "type": "tuple",
         "components": [
-          { "name": "borrower", "type": "address" },
-          { "name": "liquidationThresholdBps", "type": "uint16" },
+          { "name": "active", "type": "bool" },
+          { "name": "canQuote", "type": "bool" },
+          { "name": "collateralFactorBps", "type": "uint16" },
           { "name": "collateralDecimals", "type": "uint8" },
           { "name": "debtDecimals", "type": "uint8" },
           { "name": "flashLender", "type": "address" },
@@ -16,22 +17,20 @@
             "name": "config",
             "type": "tuple",
             "components": [
+              { "name": "market", "type": "address" },
               { "name": "collateralToken", "type": "address" },
               { "name": "triggerHF", "type": "uint64" },
               { "name": "debtToken", "type": "address" },
               { "name": "targetHF", "type": "uint64" },
-              { "name": "cap", "type": "uint192" },
-              { "name": "expiry", "type": "uint32" },
-              { "name": "maxPriceDiscountBps", "type": "uint16" }
+              { "name": "maxOraclePriceDiscountBps", "type": "uint16" }
             ]
           },
-          { "name": "premiumBps", "type": "uint128" },
-          { "name": "healthFactor", "type": "uint256" },
+          { "name": "flashLoanFeeBps", "type": "uint128" },
           { "name": "allowance", "type": "uint256" },
           { "name": "collateralBalance", "type": "uint256" },
           { "name": "debtAmount", "type": "uint256" },
-          { "name": "collateralPrice", "type": "uint256" },
-          { "name": "debtPrice", "type": "uint256" },
+          { "name": "collateralOraclePrice", "type": "uint256" },
+          { "name": "debtOraclePrice", "type": "uint256" },
           { "name": "collateralDebitBuffer", "type": "uint256" }
         ]
       }

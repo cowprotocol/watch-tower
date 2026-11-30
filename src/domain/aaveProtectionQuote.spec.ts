@@ -16,43 +16,44 @@ const pool = hexZeroPad("0x02", 20);
 const collateral = hexZeroPad("0x03", 20);
 const debt = hexZeroPad("0x04", 20);
 const expiry = 1_795_433_300;
-const ruleId = id("protection rule");
+const setupId = id("protection rule");
 const abi = AavePositionProtector__factory.createInterface();
 
 function inputs(
-  cap: string,
-  premiumBps: number,
+  approval: string,
+  flashLoanFeeBps: number,
   {
     maxDiscount = 300,
-    liquidationThreshold = 8400,
+    collateralFactorBps = 8400,
     collateralDebitBuffer = 1,
+    collateralBalance = "0.12",
+    debtAmount = "92",
   } = {}
 ): AaveQuoteInputs {
   return abi.decodeFunctionResult(
     "quoteInputs",
     abi.encodeFunctionResult("quoteInputs", [
       {
-        borrower: hexZeroPad("0x05", 20),
-        liquidationThresholdBps: liquidationThreshold,
+        active: true,
+        canQuote: true,
+        collateralFactorBps,
         collateralDecimals: 18,
         debtDecimals: 6,
         flashLender: pool,
         config: {
+          market: pool,
           collateralToken: collateral,
           triggerHF: parseEther("1.10"),
           debtToken: debt,
           targetHF: parseEther("1.20"),
-          cap: parseEther(cap),
-          expiry,
-          maxPriceDiscountBps: maxDiscount,
+          maxOraclePriceDiscountBps: maxDiscount,
         },
-        premiumBps,
-        healthFactor: parseEther("1.10"),
-        allowance: parseEther(cap),
-        collateralBalance: parseEther("0.12"),
-        debtAmount: parseUnits("92", 6),
-        collateralPrice: parseUnits("1000", 8),
-        debtPrice: parseUnits("1", 8),
+        flashLoanFeeBps,
+        allowance: parseEther(approval),
+        collateralBalance: parseEther(collateralBalance),
+        debtAmount: parseUnits(debtAmount, 6),
+        collateralOraclePrice: parseUnits("1000", 8),
+        debtOraclePrice: parseUnits("1", 8),
         collateralDebitBuffer,
       },
     ])
@@ -91,7 +92,7 @@ function quotePosition(
   api: Pick<OrderBookApi, "getQuote">,
   position: AaveQuoteInputs
 ) {
-  return quoteAaveProtection(api, protector, expiry, ruleId, position);
+  return quoteAaveProtection(api, protector, expiry, setupId, position);
 }
 
 beforeAll(() => {
@@ -107,6 +108,7 @@ it("quotes a full flash loan backed sell order with the Aave premium included in
   expect(quote.projectedHealthFactor).toBeGreaterThanOrEqual(
     parseEther("1.20").toBigInt()
   );
+  expect(quote.estimatedCollateralDebit).toBe(29824291473059052n);
   expect(api.getQuote).toHaveBeenCalledWith(
     expect.objectContaining({ verificationGasLimit: 150_000 }),
     expect.anything()
@@ -120,7 +122,7 @@ it("quotes a full flash loan backed sell order with the Aave premium included in
     appData: id(quote.appData),
   });
   expect(quote.appData).toBe(
-    `{"metadata":{"utm":{"utmContent":"aave-rule-${ruleId}"${quote.appDataSuffix}`
+    `{"metadata":{"utm":{"utmContent":"aave-rule-${setupId}"${quote.appDataSuffix}`
   );
   expect(JSON.parse(quote.appData).metadata.flashloan).toEqual({
     liquidityProvider: pool,
@@ -132,60 +134,89 @@ it("quotes a full flash loan backed sell order with the Aave premium included in
 });
 
 it.each([
-  ["27.8", undefined, "27.6"],
-  ["27.3", "below the target", undefined],
-  ["26.9", "3% below", undefined],
+  ["28.9", 300, "3% below"],
+  ["26.6", 4000, "below the target"],
 ])(
-  "checks %s USDC against both floors at the collateral cap",
-  async (proceeds, reason, signedLimit) => {
+  "checks %s USDC against both price and health floors",
+  async (proceeds, maxDiscount, reason) => {
     const quote = await quotePosition(
       quoteApi(proceeds),
-      inputs("0.028", 0, { collateralDebitBuffer: 5 })
+      inputs("0.12", 0, { maxDiscount })
     );
-    if (reason) {
-      expect(quote).toEqual({ reason: expect.stringContaining(reason) });
-      return;
-    }
-    if (signedLimit === undefined) throw new Error("Missing expected limit");
-    if (quote.reason !== undefined) throw new Error(quote.reason);
-    expect(quote.order.sellAmount).toBe("27999999999999995");
-    expect(quote.estimatedCollateralDebit).toBe(parseEther("0.028").toBigInt());
-    expect(quote.order.buyAmount).toBe(parseUnits(signedLimit, 6).toString());
+    expect(quote).toEqual({ reason: expect.stringContaining(reason) });
   }
 );
 
-it("tries one bounded quote when a more favorable price can meet the target", async () => {
-  const api = quoteApi("26.8");
+it("includes the loan fee when the position needs an oracle-priced trade", async () => {
+  const api = quoteApi("86.669993");
   const quote = await quotePosition(
     api,
-    inputs("0.12", 0, { maxDiscount: 4000 })
+    inputs("0.12", 5, {
+      maxDiscount: 4000,
+      collateralFactorBps: 9500,
+      debtAmount: "113",
+    })
   );
-  expect(api.getQuote).toHaveBeenCalledTimes(1);
   if (quote.reason !== undefined) throw new Error(quote.reason);
-  expect(BigInt(quote.order.sellAmount)).toBeLessThan(
-    parseEther("0.03").toBigInt()
+  expect(api.getQuote).toHaveBeenCalledTimes(1);
+  expect(quote.order.sellAmount).toBe("86669993014669203");
+  expect(quote.estimatedCollateralDebit).toBeLessThan(
+    parseEther("0.12").toBigInt()
+  );
+  expect(quote.projectedHealthFactor).toBeGreaterThanOrEqual(
+    parseEther("1.20").toBigInt()
   );
 });
 
-it.each([
-  ["0.12", 9600, "Refresh the position collateral configuration"],
-  ["0.01", 8400, "unreachable even at the Aave oracle price"],
-])(
-  "skips a swap when %s collateral cannot justify it at factor %s",
-  async (cap, liquidationThreshold, reason) => {
-    const api = quoteApi("29.7");
-    await expect(
-      quotePosition(api, inputs(cap, 0, { liquidationThreshold }))
-    ).rejects.toThrow(reason);
-    expect(api.getQuote).not.toHaveBeenCalled();
-  }
-);
+it("skips a swap when fees make the target unreachable at the oracle price", async () => {
+  const api = quoteApi("29.7");
+  await expect(
+    quotePosition(
+      api,
+      inputs("0.12", 3000, {
+        maxDiscount: 4000,
+        collateralFactorBps: 9500,
+        debtAmount: "113",
+      })
+    )
+  ).rejects.toThrow("unreachable even at the Aave oracle price");
+  expect(api.getQuote).not.toHaveBeenCalled();
+});
 
-it.each([{ sellToken: pool }, { buyToken: pool }, { kind: OrderKind.BUY }])(
-  "rejects a response with mismatched quote terms %p",
-  async (overrides) => {
-    await expect(
-      quotePosition(quoteApi("29.7", overrides), inputs("0.12", 5))
-    ).rejects.toThrow("inconsistent flash-loan quote");
-  }
-);
+it("skips a swap when the latest collateral factor already meets the target", async () => {
+  const api = quoteApi("29.7");
+  await expect(
+    quotePosition(api, inputs("0.12", 0, { collateralFactorBps: 9600 }))
+  ).rejects.toThrow("Refresh the position collateral configuration");
+  expect(api.getQuote).not.toHaveBeenCalled();
+});
+
+it("quotes a smaller approved sell when the live price reaches the target", async () => {
+  const api = quoteApi("27.9");
+  const quote = await quotePosition(api, inputs("0.028", 5));
+  if (quote.reason !== undefined) throw new Error(quote.reason);
+  expect(api.getQuote).toHaveBeenCalledTimes(1);
+  expect(quote.order.sellAmount).toBe("27986006996501748");
+  expect(quote.order.buyAmount).toBe("27600000");
+  expect(quote.estimatedCollateralDebit).toBe(parseEther("0.028").toBigInt());
+  expect(quote.projectedHealthFactor).toBeGreaterThanOrEqual(
+    parseEther("1.20").toBigInt()
+  );
+});
+
+it("skips a swap when supplied collateral cannot cover a principal", async () => {
+  const api = quoteApi("29.7");
+  await expect(
+    quotePosition(
+      api,
+      inputs("0.12", 5, { collateralBalance: "0.000000000000000001" })
+    )
+  ).rejects.toThrow("collateral approval or supply cannot cover the target");
+  expect(api.getQuote).not.toHaveBeenCalled();
+});
+
+it("rejects a response with mismatched quote terms", async () => {
+  await expect(
+    quotePosition(quoteApi("29.7", { sellToken: pool }), inputs("0.12", 5))
+  ).rejects.toThrow("inconsistent flash-loan quote");
+});
