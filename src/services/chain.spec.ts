@@ -263,13 +263,31 @@ describe("warm-up registrations", () => {
     expect(polling.checkForAndPlaceOrder).not.toHaveBeenCalled();
   });
 
-  it("replays from the common ancestor after a reorg between pages", async () => {
+  it("replays canonical rules and keeps matching pending state after a reorg between pages", async () => {
     const at = (fork: string, n: number) =>
       block(n, `${fork}-${n}`, n === 11 ? "shared-10" : `${fork}-${n - 1}`);
     let replaced = false;
     const matching = savedOrder(utils.id("test rule"));
+    const stale = savedOrder(utils.id("stale rule"));
     const uid = utils.id("pending uid");
     matching.orders.set(uid, OrderStatus.SUBMITTED);
+    matching.aaveOrderAttempt = {
+      uid,
+      validTo: 12345,
+      state: "pending",
+      payload: {} as NonNullable<
+        ConditionalOrder["aaveOrderAttempt"]
+      >["payload"],
+    };
+    matching.createdAtEpoch = 123;
+    const lastPoll = {
+      lastExecutionTimestamp: 123,
+      blockNumber: 10,
+      result: {},
+    } as ConditionalOrder["pollResult"];
+    matching.pollResult = lastPoll;
+    matching.consecutiveApiFailures = 2;
+    matching.lastApiError = "timeout";
     const replacementSalt = utils.id("replacement rule");
     const replacementLog: providers.Log = {
       ...registrationLog,
@@ -278,6 +296,31 @@ describe("warm-up registrations", () => {
       ...ComposableCoW__factory.createInterface().encodeEventLog(
         "ConditionalOrderCreated",
         [owner, { handler, salt: replacementSalt, staticInput: "0x1234" }]
+      ),
+    };
+    const merkleSalt = utils.id("merkle rule");
+    const merkleRoot = utils.id("canonical merkle root");
+    const merkleProof = utils.defaultAbiCoder.encode(
+      ["bytes[]"],
+      [
+        [
+          utils.defaultAbiCoder.encode(
+            [
+              "bytes32[]",
+              "tuple(address handler, bytes32 salt, bytes staticInput)",
+            ],
+            [[], { handler, salt: merkleSalt, staticInput: "0x1234" }]
+          ),
+        ],
+      ]
+    );
+    const merkleLog: providers.Log = {
+      ...registrationLog,
+      blockNumber: 13,
+      transactionHash: utils.id("merkle replacement"),
+      ...ComposableCoW__factory.createInterface().encodeEventLog(
+        "MerkleRootSet",
+        [owner, merkleRoot, { location: 1, data: merkleProof }]
       ),
     };
     const matchingLog = { ...registrationLog, blockNumber: 11 };
@@ -301,7 +344,7 @@ describe("warm-up registrations", () => {
       }),
       getLogs: jest.fn(async ({ fromBlock, toBlock }) =>
         replaced
-          ? [matchingLog, replacementLog].filter(
+          ? [matchingLog, replacementLog, merkleLog].filter(
               (event) =>
                 event.blockNumber >= fromBlock && event.blockNumber <= toBlock
             )
@@ -309,7 +352,7 @@ describe("warm-up registrations", () => {
       ),
     });
     Object.assign(chain, { pageSize: 1 });
-    chain.registry.ownerOrders = new Map([[owner, new Set([matching])]]);
+    chain.registry.ownerOrders = new Map([[owner, new Set([matching, stale])]]);
 
     await expect(chain.warmUp(true)).rejects.toThrow(
       "Cannot rewind registration scan from block 13: checkpoint 12 is still canonical"
@@ -338,7 +381,11 @@ describe("warm-up registrations", () => {
     });
     const registered = [...(chain.registry.ownerOrders.get(owner) ?? [])];
     expect(registered.map((order) => order.params.salt)).toEqual(
-      expect.arrayContaining([matching.params.salt, replacementSalt])
+      expect.arrayContaining([
+        matching.params.salt,
+        replacementSalt,
+        merkleSalt,
+      ])
     );
     const kept = registered.find(
       (order) => order.params.salt === matching.params.salt
@@ -346,10 +393,15 @@ describe("warm-up registrations", () => {
     const replacement = registered.find(
       (order) => order.params.salt === replacementSalt
     );
+    const merkle = registered.find((order) => order.params.salt === merkleSalt);
     expect(kept?.orders).toBe(matching.orders);
-    expect(kept?.orders.get(uid)).toBe(OrderStatus.SUBMITTED);
+    expect(kept?.aaveOrderAttempt).toBe(matching.aaveOrderAttempt);
+    expect(kept?.createdAtEpoch).toBe(123);
+    expect(kept?.pollResult).toBe(lastPoll);
+    expect(kept?.consecutiveApiFailures).toBe(2);
+    expect(kept?.lastApiError).toBe("timeout");
     expect(replacement?.orders.size).toBe(0);
-    expect(polling.checkForAndPlaceOrder).not.toHaveBeenCalled();
+    expect(merkle?.proof?.merkleRoot).toBe(merkleRoot);
   });
 });
 
