@@ -327,8 +327,8 @@ export class ChainContext {
         }, {});
 
         // Process blocks in order
-        for (const blockNumberKey of Object.keys(eventsByBlock).sort()) {
-          const blockNumber = Number(blockNumberKey);
+        const blockNumbers = Object.keys(eventsByBlock).map(Number);
+        for (const blockNumber of blockNumbers.sort((a, b) => a - b)) {
           await processBlockAndPersist({
             context: this,
             blockNumber,
