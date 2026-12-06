@@ -1,3 +1,11 @@
+/** Milliseconds available for one request, capped by its timeout and the shared deadline. */
+export function remainingRequestTime(
+  deadlineMs: number,
+  capMs: number
+): number {
+  return Math.max(0, Math.min(capMs, deadlineMs - Date.now()));
+}
+
 /** Thrown when an operation wrapped in `withTimeout` does not settle in time */
 export class TimeoutError extends Error {
   constructor(operation: string, timeoutMs: number) {
