@@ -8,6 +8,7 @@ import {
 import { ConditionalOrder, OrderStatus, Registry } from "../../types";
 import { WATCHDOG_TIMEOUT_DEFAULT_SECS } from "../../services/chain";
 import { initLogging, withTimeout } from "../../utils";
+import { FilterAction, FilterPolicy } from "./filtering/policy";
 import { PollResultCode } from "@cowprotocol/sdk-composable";
 
 initLogging({});
@@ -144,6 +145,59 @@ describe("postDiscreteOrder", () => {
 
     expect(result).toMatchObject({ result: PollResultCode.UNEXPECTED_ERROR });
     expect((result as { reason: string }).reason).toContain("socket hang up");
+  });
+});
+
+describe("stored order owner filters", () => {
+  const configuredOwner = "0x00000000000000000000000000000000000000Ab";
+  const storedOwner = configuredOwner.toLowerCase();
+  const params = { handler: "0xhandler", salt: "0xsalt", staticInput: "0x" };
+
+  it("passes only the stored owner selected by --only-owner to the filter policy", async () => {
+    const storedOrder = { id: "0xid", tx: "0xtx", params };
+    const registry = {
+      ownerOrders: new Map([
+        [storedOwner, new Set([{ ...storedOrder }])],
+        ["0xother", new Set([{ ...storedOrder }])],
+      ]),
+      prune: () => 0,
+      write: jest.fn(),
+    };
+    const preFilter = jest.fn(() => FilterAction.SKIP);
+
+    await checkForAndPlaceOrder(
+      {
+        chainId: 1,
+        registry,
+        addresses: [configuredOwner],
+        filterPolicy: { preFilter },
+      } as never,
+      { number: 1, timestamp: 1 } as never
+    );
+
+    expect(preFilter).toHaveBeenCalledTimes(1);
+    expect(preFilter).toHaveBeenCalledWith(
+      expect.objectContaining({ owner: storedOwner })
+    );
+  });
+
+  it.each([
+    [configuredOwner, storedOwner],
+    [storedOwner, configuredOwner],
+  ])("applies the rule for %s when the stored owner is %s", (rule, owner) => {
+    const policy = new FilterPolicy({
+      defaultAction: "DROP",
+      owners: { [rule]: "ACCEPT" },
+    });
+
+    expect(
+      policy.preFilter({
+        owner,
+        conditionalOrderId: "0xid",
+        transaction: "0xtx",
+        conditionalOrderParams: params,
+      })
+    ).toBe(FilterAction.ACCEPT);
   });
 });
 
