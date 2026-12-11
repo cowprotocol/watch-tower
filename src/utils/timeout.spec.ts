@@ -1,4 +1,4 @@
-import { TimeoutError, withTimeout } from "./timeout";
+import { remainingRequestTime, TimeoutError, withTimeout } from "./timeout";
 
 describe("withTimeout", () => {
   it("resolves with the value when the operation completes in time", async () => {
@@ -39,4 +39,15 @@ describe("withTimeout", () => {
 
     expect(pendingTimers()).toBe(before);
   });
+});
+
+it("caps a request by both its timeout and the remaining time", () => {
+  const clock = jest.spyOn(Date, "now").mockReturnValue(100);
+  try {
+    expect(remainingRequestTime(200, 50)).toBe(50);
+    expect(remainingRequestTime(125, 50)).toBe(25);
+    expect(remainingRequestTime(99, 50)).toBe(0);
+  } finally {
+    clock.mockRestore();
+  }
 });
