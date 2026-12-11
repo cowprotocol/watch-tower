@@ -8,6 +8,7 @@ import { EthersV5Adapter } from "@cowprotocol/sdk-ethers-v5-adapter";
 import { ethers, providers } from "ethers";
 import { DBService } from ".";
 import type { AaveDeployment } from "../domain/aave/market";
+import { readAaveConfig } from "../domain/aave/config";
 import { processNewOrderEvent } from "../domain/events";
 import { checkForAndPlaceOrder } from "../domain/polling";
 import { policy } from "../domain/polling/filtering";
@@ -150,6 +151,9 @@ export class ChainContext {
     this.processEveryNumBlocks = options.processEveryNumBlocks ?? 1;
     this.watchdogTimeout = watchdogTimeout ?? WATCHDOG_TIMEOUT_DEFAULT_SECS;
     this.addresses = owners;
+    const aave = readAaveConfig(options);
+    this.aaveProtectionHandler = aave?.handler;
+    this.aaveDeployments = aave?.deployments;
 
     this.provider = provider;
     this.chainId = chainId;
@@ -388,6 +392,8 @@ export class ChainContext {
 
     // If one-shot, return
     if (oneShot) {
+      if (this.aaveProtectionHandler)
+        await checkForAndPlaceOrder(this, currentBlock);
       return;
     }
 
