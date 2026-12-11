@@ -17,6 +17,12 @@ If running your own watch-tower instance, you will need the following:
 
 **NOTE**: The `pageSize` option is used to specify the number of blocks to fetch from the blockchain when querying historical events (`eth_getLogs`). The default is `5000`, which is the maximum number of blocks that can be fetched in a single request from Infura. If you are running the watch-tower against your own RPC, you may want to set this to `0` to fetch all blocks in one request, as opposed to paging requests.
 
+### Aave protection
+
+Set `aavePartialProtectionHandler` to the verified partial handler address on the chain. Allow the Protector owners in the chain configuration and record their market versions and runtime code hashes in `aaveDeployments`. Existing full-order deployments use `aaveProtectionHandler`. Both addresses can be configured on the same chain.
+
+Watchtower saves the signed parent BUY before submission. On restart it checks the position, registration, Settlement counter and collateral spent before acting on the same UID. A partial order can expire below the borrower's target. Each solver must provide a loan sized to its own fill, including enough proceeds to repay the current lender premium.
+
 ### Docker
 
 The preferred method of deployment is using `docker`. The watch-tower is available as a docker image on [GitHub](https://github.com/cowprotocol/watch-tower/pkgs/container/watch-tower). The tags available are:

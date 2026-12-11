@@ -179,7 +179,10 @@ async function fetchProtectionQuote(
   const buyAmount = loanRepayment(principal, inputs.flashLoanFeeBps.toBigInt());
 
   const document = await appDataSdk.generateAppDataDoc({
-    appCode: "aave-protection-poc",
+    appCode:
+      inputs.partialGeneration === undefined
+        ? "aave-protection-poc"
+        : `aave-protection-${inputs.partialGeneration}`,
     metadata: {
       flashloan: {
         liquidityProvider: flashLender,
@@ -190,7 +193,12 @@ async function fetchProtectionQuote(
       },
     },
   });
-  const appData = JSON.stringify(document);
+  // The partial handler verifies the exact appCode prefix against this registration.
+  const appData = JSON.stringify(
+    inputs.partialGeneration === undefined
+      ? document
+      : { appCode: document.appCode, ...document }
+  );
   const appDataHash = ethers.utils.id(appData);
 
   const terms = {
@@ -266,6 +274,9 @@ async function fetchProtectionQuote(
   return {
     swap,
     principal,
+    ...(inputs.partialGeneration !== undefined && {
+      partialGeneration: inputs.partialGeneration,
+    }),
     order: {
       ...terms,
       appData: appDataHash,
@@ -273,7 +284,7 @@ async function fetchProtectionQuote(
       buyAmount: buyAmount.toString(),
       feeAmount: "0",
       kind: OrderKind.BUY,
-      partiallyFillable: false,
+      partiallyFillable: inputs.partialGeneration !== undefined,
       sellTokenBalance: OrderBalance.ERC20,
       buyTokenBalance: OrderBalance.ERC20,
     } satisfies Order,

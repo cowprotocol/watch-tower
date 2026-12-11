@@ -11,10 +11,12 @@ type Registration = Pick<
 
 export class AaveRegistration {
   static matchesHandler(
-    { aaveProtectionHandler }: ChainContext,
+    { aaveProtectionHandler, aavePartialProtectionHandler }: ChainContext,
     handler: string
   ): boolean {
-    return aaveProtectionHandler?.toLowerCase() === handler.toLowerCase();
+    return [aaveProtectionHandler, aavePartialProtectionHandler].some(
+      (configured) => configured?.toLowerCase() === handler.toLowerCase()
+    );
   }
 
   /** Returns the reason to reject a newly observed or restored registration. */

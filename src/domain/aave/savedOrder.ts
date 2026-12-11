@@ -70,7 +70,8 @@ export function matchesSavedOrder(
     payload.from?.toLowerCase() === owner.toLowerCase() &&
     payload.receiver?.toLowerCase() === owner.toLowerCase() &&
     payload.kind === OrderKind.BUY &&
-    !payload.partiallyFillable &&
+    payload.partiallyFillable === !!terms.partial &&
+    terms.partial?.generation === inputs.partialGeneration &&
     payload.feeAmount === "0" &&
     payload.signingScheme === "eip1271" &&
     payload.validTo === attempt.validTo &&

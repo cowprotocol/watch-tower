@@ -58,7 +58,9 @@ export async function pollAaveProtection(
           protector,
           blockNumber,
           context.aaveDeployments?.[owner.toLowerCase()],
-          deadline
+          deadline,
+          rule.params.handler.toLowerCase() ===
+            context.aavePartialProtectionHandler?.toLowerCase()
         ),
         aaveRequestTimeout(deadline),
         "Aave quote inputs"
@@ -208,6 +210,13 @@ async function quoteAndSubmit(
       payload,
       fromBlock: blockNumber,
       terms: {
+        ...(inputs.partialGeneration !== undefined && {
+          partial: {
+            generation: inputs.partialGeneration,
+            filled: "0",
+            spent: "0",
+          },
+        }),
         position: {
           borrower: limits.borrower,
           market: config.market,
