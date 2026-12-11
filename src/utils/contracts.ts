@@ -336,3 +336,5 @@ function generateCustomErrorSelectorMap(): Record<
 
   return CUSTOM_ERROR_SELECTOR_MAP;
 }
+
+export const GPV2SETTLEMENT = "0x9008D19f58AAbD9eD0D60971565AA8510560ab41";
