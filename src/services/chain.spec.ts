@@ -1,5 +1,8 @@
-import { providers } from "ethers";
+import { constants, providers } from "ethers";
+import { ComposableCoW__factory } from "../types";
+import { initLogging } from "../utils";
 import {
+  ChainContext,
   ChainSync,
   RPC_TIMEOUT_MS,
   WARM_UP_RPC_TIMEOUT_MS,
@@ -114,4 +117,51 @@ describe("warm-up RPC bounds", () => {
     // behind a watchdog and has to fail fast instead.
     expect(WARM_UP_RPC_TIMEOUT_MS).toBeGreaterThan(RPC_TIMEOUT_MS);
   });
+});
+
+it("checkpoints backfilled event blocks in numeric order within a page", async () => {
+  initLogging({ logLevel: "ERROR" });
+  const eventBlocks = [99, 100] as const;
+  const [firstBlock, pageEnd] = eventBlocks;
+  const provider = new providers.StaticJsonRpcProvider();
+  const abi = ComposableCoW__factory.createInterface();
+  const registration = abi.encodeEventLog("ConditionalOrderCreated", [
+    constants.AddressZero,
+    [constants.AddressZero, constants.HashZero, "0x"],
+  ]);
+  jest.spyOn(provider, "getLogs").mockResolvedValue(
+    eventBlocks.map(
+      (blockNumber) =>
+        ({
+          ...registration,
+          blockNumber,
+          transactionHash: constants.HashZero,
+        } as providers.Log)
+    )
+  );
+  jest.spyOn(provider, "getBlock").mockImplementation(async (tag) => ({
+    ...block(tag === "latest" ? pageEnd : Number(tag), constants.HashZero),
+    timestamp: 0,
+  }));
+  jest.spyOn(provider, "getTransactionReceipt").mockResolvedValue(null!);
+
+  const checkpoints: number[] = [];
+  const registry = {
+    lastProcessedBlock: { number: firstBlock - 1 },
+    write: async () => {
+      checkpoints.push(registry.lastProcessedBlock.number);
+    },
+  };
+  const context = {
+    provider,
+    registry,
+    chainId: 1,
+    pageSize: eventBlocks.length,
+    processEveryNumBlocks: pageEnd + 1,
+  } as unknown as ChainContext;
+
+  await ChainContext.prototype.warmUp.call(context, true);
+
+  // Warm-up saves each event block, then saves the end of the page.
+  expect(checkpoints).toEqual([...eventBlocks, pageEnd]);
 });
