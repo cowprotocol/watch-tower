@@ -20,9 +20,12 @@ import {
   metrics,
   toConditionalOrderParams,
 } from "../../utils";
+import { AaveRegistration } from "../aave/registration";
 import { policy } from "../polling/filtering";
 
 const composableCow = ComposableCoW__factory.createInterface();
+
+type RegistrationResult = boolean | "refreshed";
 
 /**
  * Process a new order event for `ComposableCoW` contract:
@@ -53,11 +56,14 @@ export async function processNewOrderEvent(
 
     const { error, added } = await decodeAndAddOrder(event, context);
 
-    if (added) {
+    if (added === true) {
       const network = context.chainId.toString();
       metrics.ownersTotal.labels(network).inc();
       metrics.activeOrdersTotal.labels(network).inc();
       numContractsAdded++;
+    } else if (added === "refreshed") {
+      await registry.write();
+      return;
     } else {
       log.error(
         `Failed to register Smart Order from tx ${tx} on block ${blockNumber}. Error: ${error}`
@@ -96,7 +102,7 @@ export async function processNewOrderEvent(
 async function decodeAndAddOrder(
   event: providers.Log,
   context: ChainContext
-): Promise<{ error: boolean; added: boolean }> {
+): Promise<{ error: boolean; added: RegistrationResult }> {
   const { chainId, registry } = context;
   const log = getLogger({
     name: "decodeAndAddOrder",
@@ -105,7 +111,7 @@ async function decodeAndAddOrder(
   });
   const { transactionHash: tx } = event;
   const { network } = registry;
-  let added = false;
+  let added: RegistrationResult = false;
 
   try {
     // Check if the log is a ConditionalOrderCreated event
@@ -129,7 +135,7 @@ async function decodeAndAddOrder(
         event.blockNumber,
         context
       );
-      if (added) {
+      if (added === true) {
         metrics.singleOrdersTotal.labels(network).inc();
       }
     } else if (
@@ -172,7 +178,7 @@ async function decodeAndAddOrder(
             event.blockNumber,
             context
           );
-          if (added) {
+          if (added === true) {
             metrics.merkleRootTotal.labels(network).inc();
           }
         }
@@ -207,7 +213,7 @@ function addOrder(
   composableCow: string,
   blockNumber: number,
   context: ChainContext
-): boolean {
+): RegistrationResult {
   const { chainId, registry, filterPolicy } = context;
   const log = getLogger({ name: "addOrder", chainId, blockNumber });
   const { handler, salt, staticInput } = params;
@@ -232,6 +238,15 @@ function addOrder(
     }
   }
 
+  const isAaveOrder = AaveRegistration.matchesHandler(context, handler);
+  const rejection =
+    isAaveOrder &&
+    AaveRegistration.validate(context, owner, { params, proof, composableCow });
+  if (rejection) {
+    log.info(rejection);
+    return false;
+  }
+
   if (ownerOrders.has(owner)) {
     const conditionalOrders = ownerOrders.get(owner);
     log.info(`Adding conditional order to already existing owner ${owner}`, {
@@ -250,6 +265,17 @@ function addOrder(
         getAreConditionalOrderParamsEqual(conditionalOrder.params, params);
 
       if (areConditionalOrderParamsEqual) {
+        if (isAaveOrder) {
+          const result = AaveRegistration.refresh(
+            context,
+            owner,
+            conditionalOrder,
+            tx
+          );
+          if (result === "unrelated") continue;
+          return result;
+        }
+
         exists = true;
         break;
       }
