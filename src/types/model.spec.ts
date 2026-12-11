@@ -5,8 +5,10 @@ import { setGlobalAdapter } from "@cowprotocol/cow-sdk";
 import { ConditionalOrder as SdkOrder } from "@cowprotocol/sdk-composable";
 import { EthersV5Adapter } from "@cowprotocol/sdk-ethers-v5-adapter";
 import { constants, providers } from "ethers";
+import { OrderKind, SigningScheme } from "@cowprotocol/sdk-order-book";
 
 import {
+  AaveOrderAttempt,
   ConditionalOrder,
   OrderStatus,
   OrderUid,
@@ -196,6 +198,117 @@ describe("Registry persistence", () => {
     const closed = { code: "LEVEL_DATABASE_NOT_OPEN" };
     await expect(load()).rejects.toMatchObject(closed);
     await expect(dump()).rejects.toMatchObject(closed);
+  });
+
+  const owner = "0xowner";
+  const payloadKey = "AAVE_ORDER_PAYLOADS_1";
+  const validTo = NOW + 600;
+  const attempt: Extract<AaveOrderAttempt, { state: "pending" }> = {
+    uid: orderUid(validTo),
+    validTo,
+    fromBlock: 42,
+    terms: {
+      position: { version: 3, borrower: owner, market: "0xmarket" },
+      sellToken: "0x01",
+      buyToken: "0x02",
+      sellAmount: "100",
+      buyAmount: "50",
+      principal: "49",
+    },
+    state: "pending",
+    payload: {
+      sellToken: "0x01",
+      buyToken: "0x02",
+      sellAmount: "100",
+      buyAmount: "50",
+      feeAmount: "0",
+      validTo,
+      appData: "{}",
+      kind: OrderKind.BUY,
+      partiallyFillable: false,
+      signingScheme: SigningScheme.EIP1271,
+      signature: "0x1234",
+    },
+  };
+
+  async function storePendingOrder() {
+    const order: ConditionalOrder = {
+      id: "0x01",
+      tx: "0x02",
+      proof: null,
+      composableCow: "0x03",
+      params: { handler: "0x04", salt: "0x05", staticInput: "0x" },
+      orders: new Map(),
+      aave: { attempt },
+    };
+    const registry = await load();
+    registry.ownerOrders.set(owner, new Set([order]));
+    registry.lastProcessedBlock = { number: 42, timestamp: NOW, hash: "0x42" };
+    await registry.write();
+    return { registry, order };
+  }
+
+  it("restores a pending order and its checkpoint without exposing its signed request", async () => {
+    const db = storage.getDB();
+    const write = jest.spyOn(db, "batch");
+    const { registry, order } = await storePendingOrder();
+    expect(write).toHaveBeenCalledTimes(1);
+    write.mockRestore();
+
+    await storage.close();
+    await storage.open();
+    const read = jest.spyOn(storage.getDB(), "getMany");
+    const restored = await load();
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenCalledWith(
+      expect.arrayContaining([
+        "CONDITIONAL_ORDER_REGISTRY_1",
+        "LAST_PROCESSED_BLOCK_1",
+        payloadKey,
+      ])
+    );
+    read.mockRestore();
+    expect(restored.ownerOrders.get(owner)).toEqual(new Set([order]));
+    expect(restored.lastProcessedBlock).toEqual(registry.lastProcessedBlock);
+
+    const publicOrders = await dump();
+    expect(publicOrders).toContain(attempt.uid);
+    expect(publicOrders).not.toContain('"signature"');
+    expect(registry.stringifyOrders()).not.toContain(attempt.payload.signature);
+    expect(await db.get("CONDITIONAL_ORDER_REGISTRY_1")).not.toContain(
+      '"signature"'
+    );
+    expect(await db.get(payloadKey)).toContain(attempt.payload.signature);
+
+    order.aave = {
+      attempt: { ...attempt, state: "accepted", payload: undefined },
+    };
+    await registry.write();
+    expect(await db.getMany([payloadKey])).toEqual([undefined]);
+  });
+
+  it("rejects incomplete private retry data on startup", async () => {
+    const db = storage.getDB();
+    const { registry } = await storePendingOrder();
+    await put(
+      payloadKey,
+      JSON.stringify({
+        [attempt.uid]: { ...attempt.payload, validTo: validTo + 1 },
+      })
+    );
+    await expect(load()).rejects.toThrow("Invalid or missing signed payload");
+
+    await db.del(payloadKey);
+    await expect(load()).rejects.toThrow("Invalid or missing signed payload");
+
+    await put(payloadKey, "{");
+    expect(await dump()).toContain(attempt.uid);
+    await expect(load()).rejects.toThrow(SyntaxError);
+
+    registry.ownerOrders.clear();
+    await registry.write();
+    await put(payloadKey, JSON.stringify({ [attempt.uid]: attempt.payload }));
+    await expect(load()).rejects.toThrow("without a pending order");
   });
 
   it.each([
