@@ -24,6 +24,7 @@ export function retryAfterEpoch(
   if (!(error instanceof OrderBookApiError)) return;
   const { status, headers } = error.response;
   const header = headers.get("retry-after")?.trim() ?? "";
+  // A 429 always asks us to back off. For 503, the server must supply Retry-After.
   if (
     status !== httpStatus.HTTP_STATUS_TOO_MANY_REQUESTS &&
     !(status === httpStatus.HTTP_STATUS_SERVICE_UNAVAILABLE && header)

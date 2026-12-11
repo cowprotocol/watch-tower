@@ -42,12 +42,19 @@ describe("withTimeout", () => {
 });
 
 it("caps a request by both its timeout and the remaining time", () => {
-  jest.spyOn(Date, "now").mockReturnValue(100);
+  const nowMs = 100;
+  const requestCapMs = 50;
+  const timeLeftMs = 25;
+  const clock = jest.spyOn(Date, "now").mockReturnValue(nowMs);
   try {
-    expect(remainingRequestTime(250, 50)).toBe(50);
-    expect(remainingRequestTime(125, 50)).toBe(25);
-    expect(remainingRequestTime(75, 50)).toBe(0);
+    expect(remainingRequestTime(nowMs + requestCapMs + 1, requestCapMs)).toBe(
+      requestCapMs
+    );
+    expect(remainingRequestTime(nowMs + timeLeftMs, requestCapMs)).toBe(
+      timeLeftMs
+    );
+    expect(remainingRequestTime(nowMs - 1, requestCapMs)).toBe(0);
   } finally {
-    jest.restoreAllMocks();
+    clock.mockRestore();
   }
 });
