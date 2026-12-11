@@ -7,6 +7,14 @@ import {
   ConditionalOrder as ConditionalOrderSdk,
   PollResult,
 } from "@cowprotocol/sdk-composable";
+import {
+  AAVE_ORDER_PAYLOADS,
+  type AaveRuleState,
+  encodeAaveState,
+  restoreAaveAttempts,
+  type SavedPayloads,
+} from "../domain/aave/persistence";
+export type { AaveOrderAttempt } from "../domain/aave/persistence";
 import { DBService } from "../services";
 import { getLogger } from "../utils/logging";
 import * as metrics from "../utils/metrics";
@@ -49,6 +57,8 @@ export enum OrderStatus {
 }
 
 export type ConditionalOrder = {
+  aave?: AaveRuleState;
+
   /**
    * Id of the conditional order (which also happens to be the key used for `ctx` in the ComposableCoW contract).
    *
@@ -296,7 +306,9 @@ export class Registry {
     return pruned;
   }
 
+  /** Commits the checkpoint, orders and private retry payloads in the same batch. */
   public async write(): Promise<void> {
+    const payloads: SavedPayloads = Object.create(null);
     const batch = this.storage
       .getDB()
       .batch()
@@ -312,8 +324,15 @@ export class Registry {
           CONDITIONAL_ORDER_REGISTRY_STORAGE_KEY,
           this.network
         ),
-        this.stringifyOrders()
+        JSON.stringify(this.ownerOrders, (key, value) =>
+          replacer(key, value, payloads)
+        )
       );
+
+    const payloadKey = getNetworkStorageKey(AAVE_ORDER_PAYLOADS, this.network);
+    if (Object.keys(payloads).length)
+      batch.put(payloadKey, JSON.stringify(payloads));
+    else batch.del(payloadKey);
 
     // Write or delete last notified error
     if (this.lastNotifiedError !== null) {
@@ -349,6 +368,7 @@ export class Registry {
     );
   }
 
+  /** Returns public order metadata, excluding signatures held for a retry. */
   public stringifyOrders(): string {
     return JSON.stringify(this.ownerOrders, replacer);
   }
@@ -365,7 +385,10 @@ function reviver(_key: any, value: any) {
   return value;
 }
 
-function replacer(_key: any, value: any) {
+function replacer(key: string, value: unknown, payloads?: SavedPayloads) {
+  if (key === "aave" && value)
+    return encodeAaveState(value as AaveRuleState, payloads);
+
   if (value instanceof Map) {
     return {
       dataType: "Map",
@@ -392,15 +415,18 @@ async function readRegistrySnapshot(
     LAST_PROCESSED_BLOCK_STORAGE_KEY,
   ];
   if (genesisBlockNumber !== undefined)
-    keys.push(LAST_NOTIFIED_ERROR_STORAGE_KEY);
+    keys.push(LAST_NOTIFIED_ERROR_STORAGE_KEY, AAVE_ORDER_PAYLOADS);
 
   // Read orders and their checkpoint from the same database snapshot.
-  const [savedOrders, storedVersion, savedBlock, savedError] = await storage
-    .getDB()
-    .getMany(keys.map((key) => getNetworkStorageKey(key, network)));
+  const [savedOrders, storedVersion, savedBlock, savedError, payloads] =
+    await storage
+      .getDB()
+      .getMany(keys.map((key) => getNetworkStorageKey(key, network)));
   if (
     savedOrders === undefined &&
-    (savedBlock !== undefined || storedVersion !== undefined)
+    (savedBlock !== undefined ||
+      storedVersion !== undefined ||
+      payloads !== undefined)
   ) {
     const start =
       genesisBlockNumber !== undefined
@@ -418,6 +444,10 @@ async function readRegistrySnapshot(
     throw new Error(`Invalid order registry version for network ${network}`);
   }
   const ordersPerOwner = parseConditionalOrders(savedOrders, version);
+
+  // Startup reattaches signed requests. The public dump only reads order metadata.
+  if (genesisBlockNumber !== undefined)
+    restoreAaveAttempts(ordersPerOwner, payloads);
 
   getLogger({ name: "readRegistrySnapshot" }).info(
     `Data size: ${savedOrders?.length}`,
