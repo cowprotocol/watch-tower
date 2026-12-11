@@ -27,7 +27,13 @@ export type AaveOrderAttempt = {
   | { state: "accepted" | "lookup-only"; payload?: never }
 );
 
-export type AaveRuleState = { attempt?: AaveOrderAttempt };
+export type AaveRuleState = {
+  /** The current market can differ from the one in the signed attempt after a rule edit. */
+  currentMarket?: string;
+  attempt?: AaveOrderAttempt;
+  /** Consecutive expired orders only count while this pair still needs protection. */
+  previousMiss?: string;
+};
 
 /** Public dumps expose only the UID and expiry of a submitted order. */
 export function encodeAaveState(
