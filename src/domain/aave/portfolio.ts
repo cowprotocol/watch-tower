@@ -3,11 +3,14 @@ import {
   AaveV4Hub__factory,
   AaveV4Oracle__factory,
   AaveV4Spoke__factory,
+  Multicall3__factory,
 } from "../../types";
+import { MULTICALL3 } from "../../utils/contracts";
 import { BPS, ceilDiv } from "./math";
 import { AaveInputError } from "./outcome";
 
 const RESERVE_BATCH_SIZE = 8;
+const STATUS_BATCH_SIZE = 32;
 
 /** Read other collateral and debt separately, even when both belong to the same reserve. */
 export async function portfolioLimits(
@@ -56,11 +59,10 @@ export async function portfolioLimits(
   const oracle = AaveV4Oracle__factory.connect(oracleAddress, provider);
   let otherAdjustedCollateral = 0n;
   let otherDebt = 0n;
-  async function addReserve(id: number) {
-    const [enabled, borrowed] = await spoke.getUserReserveStatus(
-      id,
-      borrower,
-      at
+  async function addReserve(id: number, status: string) {
+    const [enabled, borrowed] = spoke.interface.decodeFunctionResult(
+      "getUserReserveStatus",
+      status
     );
     const addCollateral = enabled && !collateralId.eq(id);
     const addDebt = borrowed && !debtId.eq(id);
@@ -90,15 +92,37 @@ export async function portfolioLimits(
     }
   }
 
-  // Bound concurrent RPC calls and stop starting new batches once the poll deadline expires.
+  const multicall = Multicall3__factory.connect(MULTICALL3, provider);
   const length = count.toNumber();
-  for (let start = 0; start < length; start += RESERVE_BATCH_SIZE) {
+  for (let start = 0; start < length; start += STATUS_BATCH_SIZE) {
     if (Date.now() >= deadline)
       throw new AaveInputError("Aave portfolio read budget elapsed");
-    const size = Math.min(RESERVE_BATCH_SIZE, length - start);
-    await Promise.all(
-      Array.from({ length: size }, (_, offset) => addReserve(start + offset))
-    );
+    const size = Math.min(STATUS_BATCH_SIZE, length - start);
+    const calls = Array.from({ length: size }, (_, offset) => ({
+      target: spoke.address,
+      allowFailure: false,
+      value: 0,
+      callData: spoke.interface.encodeFunctionData("getUserReserveStatus", [
+        start + offset,
+        borrower,
+      ]),
+    }));
+    const results = await multicall.callStatic.aggregate3Value(calls, at);
+    // A missing reserve could hide debt or collateral from the repayment calculation.
+    if (results.length !== size || results.some(({ success }) => !success))
+      throw new AaveInputError("Incomplete Aave reserve statuses");
+
+    // Only active reserves need further reads. Bound those RPC calls separately.
+    for (let offset = 0; offset < size; offset += RESERVE_BATCH_SIZE) {
+      if (Date.now() >= deadline)
+        throw new AaveInputError("Aave portfolio read budget elapsed");
+      const batch = results.slice(offset, offset + RESERVE_BATCH_SIZE);
+      await Promise.all(
+        batch.map(({ returnData }, i) =>
+          addReserve(start + offset + i, returnData)
+        )
+      );
+    }
   }
 
   return {

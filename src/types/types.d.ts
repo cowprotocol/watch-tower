@@ -20,6 +20,10 @@ export interface Config {
     orderBookApi?: string;
     pageSize?: number;
     /**
+     * Maximum Aave owners to poll concurrently on this chain.
+     */
+    aavePollingConcurrency?: number;
+    /**
      * Enables Aave protection for this network’s configured handler and explicitly allowed protector owners.
      */
     aaveProtectionHandler?: string;

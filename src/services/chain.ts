@@ -25,6 +25,7 @@ import {
   getLogger,
   isRunningInKubernetesPod,
   LoggerWithMethods,
+  MULTICALL3,
   metrics,
   withRetry,
   withTimeout,
@@ -55,7 +56,6 @@ export const WARM_UP_RPC_TIMEOUT_MS = 180_000;
 const WARM_UP_RPC_ATTEMPTS = 5;
 const WARM_UP_RPC_BASE_DELAY_MS = 1_000;
 
-const MULTICALL3 = "0xcA11bde05977b3631167028862bE2a173976CA11";
 const PAGE_SIZE_DEFAULT = 5000;
 
 const SDK_BACKOFF_NUM_OF_ATTEMPTS = 5;
@@ -113,6 +113,7 @@ export class ChainContext {
   readonly dryRun: boolean;
   readonly watchdogTimeout: number;
   readonly addresses?: string[];
+  readonly aavePollingConcurrency?: number;
   readonly aaveProtectionHandler?: string;
   readonly aaveDeployments?: Record<string, AaveDeployment>;
   readonly processEveryNumBlocks: number;
@@ -153,6 +154,7 @@ export class ChainContext {
     this.addresses = owners;
     const aave = readAaveConfig(options);
     this.aaveProtectionHandler = aave?.handler;
+    this.aavePollingConcurrency = aave?.concurrency;
     this.aaveDeployments = aave?.deployments;
 
     this.provider = provider;

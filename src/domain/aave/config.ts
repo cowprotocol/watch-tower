@@ -4,13 +4,20 @@ import { AaveVersion, type AaveDeployment } from "./market";
 
 export function readAaveConfig({
   aaveProtectionHandler,
+  aavePollingConcurrency: concurrency = 1,
   aaveDeployments,
   owners,
   filterPolicy,
 }: Pick<
   ContextOptions,
-  "aaveProtectionHandler" | "aaveDeployments" | "owners" | "filterPolicy"
+  | "aavePollingConcurrency"
+  | "aaveProtectionHandler"
+  | "aaveDeployments"
+  | "owners"
+  | "filterPolicy"
 >) {
+  if (!Number.isSafeInteger(concurrency) || concurrency < 1)
+    throw new Error("Aave polling concurrency must be a positive integer");
   if (!aaveProtectionHandler) return;
 
   const handler = utils.getAddress(aaveProtectionHandler);
@@ -37,5 +44,5 @@ export function readAaveConfig({
     deployments[address] = { version, codeHash: codeHash.toLowerCase() };
   }
 
-  return { handler, deployments };
+  return { handler, deployments, concurrency };
 }

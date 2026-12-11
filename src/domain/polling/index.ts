@@ -201,6 +201,7 @@ export async function checkForAndPlaceOrder(
   let ownerCounter = 0;
   let orderCounter = 0;
   let updatedCount = 0;
+  let nextCheckpoint = CHUNK_SIZE + 1;
 
   const loggerParams = {
     name: "checkForAndPlaceOrder",
@@ -223,32 +224,35 @@ export async function checkForAndPlaceOrder(
     log.debug(`Pruned ${pruned} expired discrete orders`);
   }
 
-  for (const [owner, conditionalOrders] of ownerOrders.entries()) {
-    if (!isSelected(owner)) continue;
-    ownerCounter++;
+  async function pollOwner(
+    owner: string,
+    conditionalOrders: Set<ConditionalOrder>
+  ) {
+    const ownerNumber = ++ownerCounter;
     const log = getLogger({
       ...loggerParams,
-      ownerNumber: ownerCounter,
+      ownerNumber,
     });
 
     const ordersPendingDelete = new Map<ConditionalOrder, string>();
 
     log.debug(
-      `Process owner ${ownerCounter}/${numOwners}. Owner=${owner}. Orders=${conditionalOrders.size}`
+      `Process owner ${ownerNumber}/${numOwners}. Owner=${owner}. Orders=${conditionalOrders.size}`
     );
 
     for (const conditionalOrder of conditionalOrders) {
-      orderCounter++;
+      const orderNumber = ++orderCounter;
 
       const log = getLogger({
         ...loggerParams,
         blockNumber,
-        ownerNumber: ownerCounter,
-        orderNumber: orderCounter,
+        ownerNumber,
+        orderNumber,
       });
 
       // Check if we reached the chunk size
-      if (updatedCount % CHUNK_SIZE === 1 && updatedCount > 1) {
+      if (updatedCount >= nextCheckpoint) {
+        nextCheckpoint += CHUNK_SIZE;
         // Delete orders pending delete, if any
         deleteOrders(ordersPendingDelete, conditionalOrders, log, chainId);
         // Reset tracker
@@ -267,7 +271,7 @@ export async function checkForAndPlaceOrder(
         conditionalOrder.createdAtEpoch = blockTimestamp;
       }
 
-      const logOrderDetails = `Processing order ${orderCounter}/${numOrders} with ID ${conditionalOrder.id} from TX ${conditionalOrder.tx} with params:`;
+      const logOrderDetails = `Processing order ${orderNumber}/${numOrders} with ID ${conditionalOrder.id} from TX ${conditionalOrder.tx} with params:`;
 
       const aaveDryRun =
         context.dryRun &&
@@ -345,8 +349,8 @@ export async function checkForAndPlaceOrder(
         blockTimestamp,
         blockNumber,
         context,
-        ownerCounter,
-        orderCounter
+        ownerNumber,
+        orderNumber
       );
 
       // A registration can refresh the same rule while its old poll is awaiting RPC.
@@ -398,6 +402,34 @@ export async function checkForAndPlaceOrder(
     // Delete orders we don't want to keep watching
     deleteOrders(ordersPendingDelete, conditionalOrders, log, chainId);
   }
+
+  const group: Promise<void>[] = [];
+  const concurrency = context.aavePollingConcurrency ?? 1;
+  async function flush() {
+    // Wait for every in-flight owner before advancing the registry checkpoint.
+    const results = await Promise.allSettled(group.splice(0));
+    for (const result of results) {
+      if (result.status === "rejected") throw result.reason;
+    }
+  }
+
+  for (const [owner, rules] of ownerOrders) {
+    if (!isSelected(owner)) continue;
+    const onlyAave =
+      concurrency > 1 &&
+      Array.from(rules).every((rule) =>
+        AaveRegistration.matchesHandler(context, rule.params.handler)
+      );
+    if (onlyAave) {
+      group.push(pollOwner(owner, rules));
+      if (group.length === concurrency) await flush();
+    } else {
+      // Ordinary and mixed owners keep their place between Aave groups.
+      if (group.length) await flush();
+      await pollOwner(owner, rules);
+    }
+  }
+  if (group.length) await flush();
 
   // It may be handy in other versions of the watch tower implemented in other languages
   // to not delete owners, so we can keep track of them.

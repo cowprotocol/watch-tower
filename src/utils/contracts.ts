@@ -9,6 +9,8 @@ import { metrics } from ".";
 import { ComposableCoW, ComposableCoW__factory } from "../types";
 import { getLogger } from "./logging";
 
+export const MULTICALL3 = "0xcA11bde05977b3631167028862bE2a173976CA11";
+
 // Define an enum for the custom error revert hints that can be returned by the ComposableCoW's interfaces.
 export enum CustomErrorSelectors {
   /**
