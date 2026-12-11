@@ -7,6 +7,7 @@ import { OrderBookApi } from "@cowprotocol/sdk-order-book";
 import { EthersV5Adapter } from "@cowprotocol/sdk-ethers-v5-adapter";
 import { ethers, providers } from "ethers";
 import { DBService } from ".";
+import type { AaveDeployment } from "../domain/aave/market";
 import { processNewOrderEvent } from "../domain/events";
 import { checkForAndPlaceOrder } from "../domain/polling";
 import { policy } from "../domain/polling/filtering";
@@ -112,6 +113,7 @@ export class ChainContext {
   readonly watchdogTimeout: number;
   readonly addresses?: string[];
   readonly aaveProtectionHandler?: string;
+  readonly aaveDeployments?: Record<string, AaveDeployment>;
   readonly processEveryNumBlocks: number;
 
   private sync: ChainSync;

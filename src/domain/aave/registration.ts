@@ -58,6 +58,7 @@ export class AaveRegistration {
     // Start polling the edited rule again. Keep its existing UID until it is resolved.
     stored.tx = tx;
     delete stored.pollResult;
+    if (stored.aave) delete stored.aave.currentMarket;
     return "refreshed";
   }
 }
