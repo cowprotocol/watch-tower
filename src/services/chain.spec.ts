@@ -121,6 +121,8 @@ describe("warm-up RPC bounds", () => {
 
 it("checkpoints backfilled event blocks in numeric order within a page", async () => {
   initLogging({ logLevel: "ERROR" });
+  const eventBlocks = [99, 100] as const;
+  const [firstBlock, pageEnd] = eventBlocks;
   const provider = new providers.StaticJsonRpcProvider();
   const abi = ComposableCoW__factory.createInterface();
   const registration = abi.encodeEventLog("ConditionalOrderCreated", [
@@ -128,7 +130,7 @@ it("checkpoints backfilled event blocks in numeric order within a page", async (
     [constants.AddressZero, constants.HashZero, "0x"],
   ]);
   jest.spyOn(provider, "getLogs").mockResolvedValue(
-    [99, 100].map(
+    eventBlocks.map(
       (blockNumber) =>
         ({
           ...registration,
@@ -138,14 +140,14 @@ it("checkpoints backfilled event blocks in numeric order within a page", async (
     )
   );
   jest.spyOn(provider, "getBlock").mockImplementation(async (tag) => ({
-    ...block(tag === "latest" ? 100 : Number(tag), constants.HashZero),
-    timestamp: 123,
+    ...block(tag === "latest" ? pageEnd : Number(tag), constants.HashZero),
+    timestamp: 0,
   }));
   jest.spyOn(provider, "getTransactionReceipt").mockResolvedValue(null!);
 
   const checkpoints: number[] = [];
   const registry = {
-    lastProcessedBlock: { number: 98 },
+    lastProcessedBlock: { number: firstBlock - 1 },
     write: async () => {
       checkpoints.push(registry.lastProcessedBlock.number);
     },
@@ -154,11 +156,12 @@ it("checkpoints backfilled event blocks in numeric order within a page", async (
     provider,
     registry,
     chainId: 1,
-    pageSize: 2,
-    processEveryNumBlocks: 101,
+    pageSize: eventBlocks.length,
+    processEveryNumBlocks: pageEnd + 1,
   } as unknown as ChainContext;
 
   await ChainContext.prototype.warmUp.call(context, true);
 
-  expect(checkpoints).toEqual([99, 100, 100]);
+  // Warm-up saves each event block, then saves the end of the page.
+  expect(checkpoints).toEqual([...eventBlocks, pageEnd]);
 });
