@@ -221,13 +221,7 @@ export class Registry {
     storage: DBService,
     network: string
   ): Promise<string> {
-    const [orders, version] = await storage
-      .getDB()
-      .getMany([
-        getNetworkStorageKey(CONDITIONAL_ORDER_REGISTRY_STORAGE_KEY, network),
-        getNetworkStorageKey(CONDITIONAL_ORDER_REGISTRY_VERSION_KEY, network),
-      ]);
-    const ownerOrders = loadOwnerOrders(orders, version, network);
+    const { ownerOrders } = await readRegistrySnapshot(storage, network);
     return JSON.stringify(ownerOrders, replacer, 2);
   }
 
@@ -243,24 +237,11 @@ export class Registry {
     network: string,
     genesisBlockNumber: number
   ): Promise<Registry> {
-    // Read orders and their checkpoint from the same database snapshot.
-    const [orders, version, savedError, savedBlock] = await storage
-      .getDB()
-      .getMany([
-        getNetworkStorageKey(CONDITIONAL_ORDER_REGISTRY_STORAGE_KEY, network),
-        getNetworkStorageKey(CONDITIONAL_ORDER_REGISTRY_VERSION_KEY, network),
-        getNetworkStorageKey(LAST_NOTIFIED_ERROR_STORAGE_KEY, network),
-        getNetworkStorageKey(LAST_PROCESSED_BLOCK_STORAGE_KEY, network),
-      ]);
-    if (
-      orders === undefined &&
-      (savedBlock !== undefined || version !== undefined)
-    ) {
-      throw new Error(
-        `Missing order registry for network ${network} (configured start: ${genesisBlockNumber})`
-      );
-    }
-    const ownerOrders = loadOwnerOrders(orders, version, network);
+    const { ownerOrders, savedError, savedBlock } = await readRegistrySnapshot(
+      storage,
+      network,
+      { genesisBlockNumber }
+    );
     const lastNotifiedError =
       savedError === undefined ? null : new Date(savedError);
     const lastProcessedBlock: RegistryBlock | null =
@@ -400,14 +381,32 @@ function replacer(_key: any, value: any) {
   }
 }
 
-/** Decodes one registry snapshot, including backups made before orders carried IDs. */
-function loadOwnerOrders(
-  str: string | undefined,
-  storedVersion: string | undefined,
-  network: string
-): OrdersPerOwner {
-  const loadOwnerOrdersLogger = getLogger({ name: "loadOwnerOrders" });
-  if (str === "") throw new Error("Invalid order registry");
+async function readRegistrySnapshot(
+  storage: DBService,
+  network: string,
+  startup?: { genesisBlockNumber: number }
+) {
+  const keys = [
+    CONDITIONAL_ORDER_REGISTRY_STORAGE_KEY,
+    CONDITIONAL_ORDER_REGISTRY_VERSION_KEY,
+    LAST_PROCESSED_BLOCK_STORAGE_KEY,
+  ];
+  if (startup) keys.push(LAST_NOTIFIED_ERROR_STORAGE_KEY);
+
+  // Read orders and their checkpoint from the same database snapshot.
+  const [savedOrders, storedVersion, savedBlock, savedError] = await storage
+    .getDB()
+    .getMany(keys.map((key) => getNetworkStorageKey(key, network)));
+  if (
+    savedOrders === undefined &&
+    (savedBlock !== undefined || storedVersion !== undefined)
+  ) {
+    const start = startup
+      ? ` (configured start: ${startup.genesisBlockNumber})`
+      : "";
+    throw new Error(`Missing order registry for network ${network}${start}`);
+  }
+  if (savedOrders === "") throw new Error("Invalid order registry");
   const version = Number(storedVersion ?? 1);
   if (
     !Number.isInteger(version) ||
@@ -416,7 +415,7 @@ function loadOwnerOrders(
   ) {
     throw new Error(`Invalid order registry version for network ${network}`);
   }
-  const ordersPerOwner = parseConditionalOrders(str, version);
+  const ordersPerOwner = parseConditionalOrders(savedOrders, version);
   if (
     !(ordersPerOwner instanceof Map) ||
     Array.from(ordersPerOwner.values()).some(
@@ -425,14 +424,14 @@ function loadOwnerOrders(
   )
     throw new Error("Invalid order registry");
 
-  loadOwnerOrdersLogger.info(
-    `Data size: ${str?.length}`,
+  getLogger({ name: "readRegistrySnapshot" }).info(
+    `Data size: ${savedOrders?.length}`,
     `Owners: ${ordersPerOwner.size}`,
     `Total orders: ${getOrdersCountFromOrdersPerOwner(ordersPerOwner)}`,
     `Network: ${network}`
   );
 
-  return ordersPerOwner;
+  return { ownerOrders: ordersPerOwner, savedBlock, savedError };
 }
 
 function parseConditionalOrders(

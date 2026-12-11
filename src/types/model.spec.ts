@@ -120,7 +120,7 @@ describe("Registry.prune", () => {
   });
 });
 
-describe("Registry.write", () => {
+describe("Registry persistence", () => {
   let directory: string;
   let db: Level<string, string>;
   let storage: DBService;
@@ -162,19 +162,23 @@ describe("Registry.write", () => {
     expect([...order.orders.keys()]).toEqual([expired, live]);
   });
 
-  it("opens a new registry only when the database read succeeded", async () => {
+  it("loads and dumps an empty registry for a new database", async () => {
     expect((await Registry.load(storage, "1", 1)).numOrders).toBe(0);
-    const failed = {
-      getDB: () => ({
-        getMany: () => Promise.reject(new Error("disk read failed")),
-      }),
-    } as unknown as DBService;
-    await expect(Registry.dump(failed, "1")).rejects.toThrow(
-      "disk read failed"
-    );
-    await expect(Registry.load(failed, "1", 1)).rejects.toThrow(
-      "disk read failed"
-    );
+    expect(JSON.parse(await Registry.dump(storage, "1"))).toEqual({
+      dataType: "Map",
+      value: [],
+    });
+  });
+
+  it("propagates a database read failure from load and dump", async () => {
+    await db.close();
+
+    await expect(Registry.load(storage, "1", 1)).rejects.toMatchObject({
+      code: "LEVEL_DATABASE_NOT_OPEN",
+    });
+    await expect(Registry.dump(storage, "1")).rejects.toMatchObject({
+      code: "LEVEL_DATABASE_NOT_OPEN",
+    });
   });
 
   it("restores and migrates an order from a pre-versioned database backup", async () => {
@@ -209,12 +213,22 @@ describe("Registry.write", () => {
     expect(await db.get("CONDITIONAL_ORDER_REGISTRY_VERSION_1")).toBe("2");
   });
 
-  it("refuses a checkpoint without the orders it belongs to", async () => {
-    await db.put("LAST_PROCESSED_BLOCK_1", JSON.stringify({ number: 42 }));
-    await expect(Registry.load(storage, "1", 1)).rejects.toThrow(
-      "Missing order registry"
-    );
-  });
+  it.each([
+    ["checkpoint", "LAST_PROCESSED_BLOCK_1", JSON.stringify({ number: 42 })],
+    ["version", "CONDITIONAL_ORDER_REGISTRY_VERSION_1", "2"],
+  ])(
+    "rejects a saved %s without orders in load and dump",
+    async (_, key, value) => {
+      await db.put(key, value);
+
+      await expect(Registry.load(storage, "1", 1)).rejects.toThrow(
+        "Missing order registry"
+      );
+      await expect(Registry.dump(storage, "1")).rejects.toThrow(
+        "Missing order registry"
+      );
+    }
+  );
 
   it("stops on an invalid persisted timestamp or checkpoint", async () => {
     await new Registry(new Map(), storage, "1", null, null).write();
