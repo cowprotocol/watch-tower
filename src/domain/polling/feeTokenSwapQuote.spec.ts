@@ -63,6 +63,8 @@ const APP_DATA_HASH = utils.id(APP_DATA);
 const TOKEN = 10n ** 18n;
 const MINIMUM = 100n * TOKEN;
 const QUOTE_ID = 17;
+const QUOTED_BUY_AMOUNT = "121";
+const MIN_BUY_AMOUNT = "117"; // 97% of the quote, rounded down to whole base units.
 const { defaultAbiCoder } = utils;
 const QUOTE_ABI =
   "(uint256 sellAmount,uint256 minBuyAmount,uint32 issuedAt,uint32 validTo)";
@@ -72,7 +74,7 @@ const ERC20 = new utils.Interface([
 const SETTLEMENT_ABI = GPv2Settlement__factory.createInterface();
 const QUOTE_FIELDS = {
   sellAmount: MINIMUM.toString(),
-  minBuyAmount: "117",
+  minBuyAmount: MIN_BUY_AMOUNT,
   issuedAt: QUOTE_TIME,
   validTo: ORDER_DEADLINE,
 };
@@ -211,7 +213,7 @@ function fixture({
       sellToken,
       sellAmount: (MINIMUM - TOKEN).toString(),
       feeAmount: TOKEN.toString(),
-      buyAmount: "121",
+      buyAmount: QUOTED_BUY_AMOUNT,
       kind: OrderKind.SELL,
       partiallyFillable: false,
       ...quote,
@@ -250,28 +252,37 @@ async function signedDraft(scenario: ReturnType<typeof fixture>) {
 function pollFixture({
   config = WATCHTOWER_CONFIG,
   pending,
+  records = new Map<string, string>(),
+  signer,
   finalizedAt = QUOTE_TIME,
   dryRun = false,
 }: {
   config?: FeeSwapOptions;
   pending?: object;
+  records?: Map<string, string>;
+  signer?: Wallet;
   finalizedAt?: number;
   dryRun?: boolean;
 } = {}) {
   const { args, getQuote, getBlock, call } = fixture({ finalizedAt });
+  if (pending) {
+    const key = `FEE_TOKEN_SWAP_${CHAIN_ID}_${OWNER.toLowerCase()}_${DAI.toLowerCase()}`;
+    records.set(key, JSON.stringify({ version: 1, pilot: true, pending }));
+  }
   const db = {
-    getMany: jest
-      .fn()
-      .mockResolvedValue([
-        pending
-          ? JSON.stringify({ version: 1, pilot: true, pending })
-          : undefined,
-      ]),
-    put: jest.fn(),
-    del: jest.fn(),
+    getMany: jest.fn(async (keys: string[]) =>
+      keys.map((key) => records.get(key))
+    ),
+    put: jest.fn(async (key: string, value: string) => {
+      records.set(key, value);
+    }),
+    del: jest.fn(async (key: string) => {
+      records.delete(key);
+    }),
   };
   const feeTokenSwaps = configureFeeTokenSwaps(config, CHAIN_ID, true);
   if (!feeTokenSwaps) throw new Error("Missing fee swap test config");
+  feeTokenSwaps.signer = signer;
   const context = {
     ...args,
     dryRun,
@@ -405,6 +416,33 @@ it("does not quote when reading the saved swap fails", async () => {
   await expect(run()).rejects.toThrow("Database unavailable");
   expect(getQuote).not.toHaveBeenCalled();
   expect(db.put).not.toHaveBeenCalled();
+});
+
+it("saves the UID before posting and reuses it after a lost response and restart", async () => {
+  const records = new Map<string, string>();
+  const first = pollFixture({ records, signer: SIGNER });
+  const lostResponse = {
+    result: PollResultCode.TRY_NEXT_BLOCK,
+    reason: "Order Book timed out",
+  };
+  first.post.mockImplementationOnce(async (_, uid) => {
+    expect(uid).toBe(UID);
+    expect(first.db.put).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.stringContaining(uid),
+      { sync: true }
+    );
+    return lostResponse;
+  });
+  await expect(first.run()).resolves.toEqual(lostResponse);
+  expect(first.getQuote).toHaveBeenCalledTimes(1);
+
+  const restarted = pollFixture({ records, signer: SIGNER });
+  await expect(restarted.run()).resolves.toMatchObject({
+    reason: `Fee token swap posted ${UID}`,
+  });
+  expect(restarted.getQuote).not.toHaveBeenCalled();
+  expect(restarted.post.mock.calls).toEqual(first.post.mock.calls);
 });
 
 it.each([false, true])(
@@ -705,15 +743,18 @@ it("checks chain and registration details before RPC", async () => {
 it.each([false, true])(
   "previews in dry run (signer available: %s)",
   async (hasSigner) => {
-    const { context, run, getQuote, post, db } = pollFixture({ dryRun: true });
-    if (hasSigner && context.feeTokenSwaps)
-      context.feeTokenSwaps.signer = SIGNER;
+    const { run, getQuote, post, db } = pollFixture({
+      dryRun: true,
+      signer: hasSigner ? SIGNER : undefined,
+    });
     jest.spyOn(Date, "now").mockReturnValue(NOW * 1000);
     const sign = jest.spyOn(SIGNER, "_signTypedData");
     await expect(run()).resolves.toMatchObject({
       result: PollResultCode.TRY_AT_EPOCH,
       epoch: NOW + 30,
-      reason: expect.stringContaining("for at least 117 AZTEC base units"),
+      reason: expect.stringContaining(
+        `for at least ${MIN_BUY_AMOUNT} AZTEC base units`
+      ),
     });
     expect(getQuote).toHaveBeenCalledTimes(1);
     expect(sign).not.toHaveBeenCalled();

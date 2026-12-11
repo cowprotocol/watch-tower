@@ -328,6 +328,7 @@ export async function prepareFeeTokenSwapQuote(
   )
     return retryQuote("Batch changed while quoting");
   const issuedAt = latest.timestamp;
+  // The fee offer must still be valid at signing. The signed order has its own expiry.
   const validTo = Math.min(request.validTo, market.validTo);
   if (validTo <= issuedAt || market.feeExpiresAt <= issuedAt)
     return retryQuote("Market quote expired");

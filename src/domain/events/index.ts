@@ -217,15 +217,14 @@ function addOrder(
   const { handler, salt, staticInput } = params;
   const { network, ownerOrders } = registry;
 
-  const feeHandler = context.feeTokenSwaps?.handler;
-  const feeSwapComposableCow =
-    feeHandler && handler.toLowerCase() === feeHandler
-      ? context.contract.address.toLowerCase()
-      : undefined;
-  if (
-    feeSwapComposableCow &&
-    (proof !== null || composableCow.toLowerCase() !== feeSwapComposableCow)
-  ) {
+  const isFeeSwap = handler.toLowerCase() === context.feeTokenSwaps?.handler;
+  const isDirectRegistration = (
+    registrationProof: Proof | null,
+    emitter: string
+  ) =>
+    registrationProof === null &&
+    emitter.toLowerCase() === context.contract.address.toLowerCase();
+  if (isFeeSwap && !isDirectRegistration(proof, composableCow)) {
     return false;
   }
 
@@ -269,11 +268,14 @@ function addOrder(
       if (!getAreConditionalOrderParamsEqual(conditionalOrder.params, params))
         continue;
       if (
-        !feeSwapComposableCow ||
-        (conditionalOrder.proof === null &&
-          conditionalOrder.composableCow.toLowerCase() === feeSwapComposableCow)
+        !isFeeSwap ||
+        isDirectRegistration(
+          conditionalOrder.proof,
+          conditionalOrder.composableCow
+        )
       )
         return false;
+      // Replace the old entry so it cannot hide a direct registration with the same params.
       conditionalOrders.delete(conditionalOrder);
       metrics.activeOrdersTotal.labels(chainId.toString()).dec();
     }
