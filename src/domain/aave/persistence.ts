@@ -28,6 +28,8 @@ export type AaveOrderAttempt = {
 );
 
 export type AaveRuleState = {
+  /** The current market can differ from the one in the signed attempt after a rule edit. */
+  currentMarket?: string;
   attempt?: AaveOrderAttempt;
   /** Consecutive expired orders only count while this pair still needs protection. */
   previousMiss?: string;

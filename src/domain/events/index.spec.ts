@@ -105,7 +105,7 @@ it("preserves a live UID when the same Protector edits its rule", async () => {
       sellAmount: "100",
     },
   } as const;
-  standing.aave = { attempt };
+  standing.aave = { attempt, currentMarket: emitter };
   standing.pollResult = {
     lastExecutionTimestamp: 10,
     blockNumber: 12,
@@ -115,7 +115,7 @@ it("preserves a live UID when the same Protector edits its rule", async () => {
   await register({ tx: "edited" });
   expect(standing.tx).toBe(ethers.utils.id("edited"));
   expect(standing.pollResult).toBeUndefined();
-  expect(standing.aave?.attempt).toBe(attempt);
+  expect(standing.aave).toEqual({ attempt });
   expect(orders.size).toBe(2);
   expect(registry.write).toHaveBeenCalledTimes(2);
 });

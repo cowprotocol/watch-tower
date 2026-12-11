@@ -27,6 +27,7 @@ import { ChainContext } from "../../services";
 import { ConditionalOrder, OrderStatus } from "../../types";
 
 import {
+  GPV2SETTLEMENT,
   LoggerWithMethods,
   formatStatus,
   getLogger,
@@ -35,10 +36,10 @@ import {
   TimeoutError,
   withTimeout,
 } from "../../utils";
+import { pollAaveProtection } from "../aave/poller";
+import { AaveRegistration } from "../aave/registration";
 import { badOrder, policy } from "./filtering";
 import { pollConditionalOrder } from "./poll";
-
-const GPV2SETTLEMENT = "0x9008D19f58AAbD9eD0D60971565AA8510560ab41";
 
 const HANDLED_RESULT_CODES = [
   PollResultCode.SUCCESS,
@@ -155,6 +156,11 @@ const API_ERRORS_DROP: DropApiErrorsArray = [
 // ApiErrors.AppDataHashMismatch - we never submit full appData
 
 const CHUNK_SIZE = 50; // How many orders to process before saving
+// Preview scheduling must not delay live polling after restarting with the same DB.
+const aaveDryRunHints = new WeakMap<
+  ConditionalOrder,
+  { tx: string; result: PollResult }
+>();
 
 /** `lastApiError` value used to scope a run of consecutive request timeouts */
 const TIMEOUT_ERROR_KEY = "Timeout";
@@ -225,7 +231,7 @@ export async function checkForAndPlaceOrder(
       ownerNumber: ownerCounter,
     });
 
-    let ordersPendingDelete = [];
+    const ordersPendingDelete = new Map<ConditionalOrder, string>();
 
     log.debug(
       `Process owner ${ownerCounter}/${numOwners}. Owner=${owner}. Orders=${conditionalOrders.size}`
@@ -246,7 +252,7 @@ export async function checkForAndPlaceOrder(
         // Delete orders pending delete, if any
         deleteOrders(ordersPendingDelete, conditionalOrders, log, chainId);
         // Reset tracker
-        ordersPendingDelete = [];
+        ordersPendingDelete.clear();
 
         log.debug(`Processed ${updatedCount}, saving registry`);
 
@@ -263,7 +269,21 @@ export async function checkForAndPlaceOrder(
 
       const logOrderDetails = `Processing order ${orderCounter}/${numOrders} with ID ${conditionalOrder.id} from TX ${conditionalOrder.tx} with params:`;
 
-      const { result: lastHint } = conditionalOrder.pollResult || {};
+      const aaveDryRun =
+        context.dryRun &&
+        AaveRegistration.matchesHandler(
+          context,
+          conditionalOrder.params.handler
+        );
+      const dryHint = aaveDryRunHints.get(conditionalOrder);
+      const lastHint = aaveDryRun
+        ? dryHint?.tx === conditionalOrder.tx
+          ? dryHint.result
+          : undefined
+        : conditionalOrder.pollResult?.result;
+      if (aaveDryRun && lastHint?.result === PollResultCode.DONT_TRY_AGAIN) {
+        continue;
+      }
 
       // Apply filtering policy
       if (filterPolicy) {
@@ -277,7 +297,7 @@ export async function checkForAndPlaceOrder(
         switch (filterResult) {
           case policy.FilterAction.DROP:
             log.info("Dropping conditional order. Reason: AcceptPolicy: DROP");
-            ordersPendingDelete.push(conditionalOrder);
+            ordersPendingDelete.set(conditionalOrder, conditionalOrder.tx);
             continue;
           case policy.FilterAction.SKIP:
             log.debug("Skipping conditional order. Reason: AcceptPolicy: SKIP");
@@ -318,6 +338,7 @@ export async function checkForAndPlaceOrder(
       // Proceed with the normal check
       log.info(`${logOrderDetails}`, conditionalOrder.params);
 
+      const registrationTx = conditionalOrder.tx;
       const pollResult = await processConditionalOrder(
         owner,
         conditionalOrder,
@@ -328,17 +349,24 @@ export async function checkForAndPlaceOrder(
         orderCounter
       );
 
-      // Don't try again the same order, in case that's the poll result
-      if (pollResult.result === PollResultCode.DONT_TRY_AGAIN) {
-        ordersPendingDelete.push(conditionalOrder);
-      }
+      // A registration can refresh the same rule while its old poll is awaiting RPC.
+      if (registrationTx !== conditionalOrder.tx) continue;
 
-      // Save the latest poll result
-      conditionalOrder.pollResult = {
-        lastExecutionTimestamp: blockTimestamp,
-        blockNumber: blockNumber,
-        result: pollResult,
-      };
+      if (aaveDryRun) {
+        aaveDryRunHints.set(conditionalOrder, {
+          tx: conditionalOrder.tx,
+          result: pollResult,
+        });
+      } else {
+        if (pollResult.result === PollResultCode.DONT_TRY_AGAIN) {
+          ordersPendingDelete.set(conditionalOrder, conditionalOrder.tx);
+        }
+        conditionalOrder.pollResult = {
+          lastExecutionTimestamp: blockTimestamp,
+          blockNumber,
+          result: pollResult,
+        };
+      }
       // Order needs saving!
       updatedCount++;
 
@@ -395,19 +423,16 @@ export async function checkForAndPlaceOrder(
 }
 
 function deleteOrders(
-  ordersPendingDelete: ConditionalOrder[],
+  ordersPendingDelete: Map<ConditionalOrder, string>,
   conditionalOrders: Set<ConditionalOrder>,
   log: LoggerWithMethods,
   chainId: SupportedChainId
 ) {
-  ordersPendingDelete.length &&
-    log.debug(
-      `Delete ${ordersPendingDelete.length} orders: ${ordersPendingDelete.join(
-        ", "
-      )}`
-    );
+  if (ordersPendingDelete.size)
+    log.debug(`Delete ${ordersPendingDelete.size} orders`);
 
-  for (const conditionalOrder of ordersPendingDelete) {
+  for (const [conditionalOrder, tx] of ordersPendingDelete) {
+    if (conditionalOrder.tx !== tx) continue;
     const deleted = conditionalOrders.delete(conditionalOrder);
     const action = deleted ? "Stop Watching" : "Failed to stop watching";
 
@@ -445,6 +470,18 @@ async function processConditionalOrder(
   ];
   try {
     metrics.pollingRunsTotal.labels(...metricLabels).inc();
+
+    if (AaveRegistration.matchesHandler(context, handler)) {
+      return pollAaveProtection({
+        context,
+        owner,
+        rule: conditionalOrder,
+        blockNumber,
+        blockTimestamp,
+        computeUid: (order) => getOrderUid(chainId, order, owner),
+        metricLabels,
+      });
+    }
 
     const proof = conditionalOrder.proof
       ? conditionalOrder.proof.path.map((c) => c.toString())
