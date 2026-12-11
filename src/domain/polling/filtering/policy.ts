@@ -27,6 +27,13 @@ export interface FilterParams {
   conditionalOrderParams: ConditionalOrderParams;
 }
 
+/** Match --only-owner the same way for event logs and restored orders. */
+export function selectedOwners(addresses?: string[]) {
+  const owners =
+    addresses && new Set(addresses.map((address) => address.toLowerCase()));
+  return (owner: string) => !owners || owners.has(owner.toLowerCase());
+}
+
 export class FilterPolicy {
   protected config: PolicyConfig | undefined;
 

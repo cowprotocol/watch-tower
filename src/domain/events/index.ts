@@ -2,15 +2,13 @@ import {
   ConditionalOrder,
   ConditionalOrderParams,
 } from "@cowprotocol/sdk-composable";
-import { BytesLike, ethers } from "ethers";
+import { BytesLike, ethers, providers } from "ethers";
 
 import { ChainContext } from "../../services/chain";
 import {
   ComposableCoW,
   ComposableCoW__factory,
-  ConditionalOrderCreatedEvent,
   IConditionalOrder,
-  MerkleRootSetEvent,
   Owner,
   Proof,
   Registry,
@@ -36,7 +34,7 @@ const composableCow = ComposableCoW__factory.createInterface();
  */
 export async function processNewOrderEvent(
   context: ChainContext,
-  event: ConditionalOrderCreatedEvent
+  event: providers.Log
 ) {
   const { chainId, registry } = context;
 
@@ -96,7 +94,7 @@ export async function processNewOrderEvent(
 }
 
 async function decodeAndAddOrder(
-  event: ConditionalOrderCreatedEvent | MerkleRootSetEvent,
+  event: providers.Log,
   context: ChainContext
 ): Promise<{ error: boolean; added: boolean }> {
   const { chainId, registry } = context;
@@ -114,21 +112,20 @@ async function decodeAndAddOrder(
     if (
       event.topics[0] === composableCow.getEventTopic("ConditionalOrderCreated")
     ) {
-      const eventLog = event as ConditionalOrderCreatedEvent;
       // Decode the log
       const [owner, params] = composableCow.decodeEventLog(
         "ConditionalOrderCreated",
-        eventLog.data,
-        eventLog.topics
+        event.data,
+        event.topics
       ) as [string, IConditionalOrder.ConditionalOrderParamsStruct];
 
       // Attempt to add the conditional order to the registry
       added = addOrder(
-        eventLog.transactionHash,
+        event.transactionHash,
         owner,
         toConditionalOrderParams(params),
         null,
-        eventLog.address,
+        event.address,
         event.blockNumber,
         context
       );
@@ -138,11 +135,10 @@ async function decodeAndAddOrder(
     } else if (
       event.topics[0] == composableCow.getEventTopic("MerkleRootSet")
     ) {
-      const eventLog = event as MerkleRootSetEvent;
       const [owner, root, proof] = composableCow.decodeEventLog(
         "MerkleRootSet",
-        eventLog.data,
-        eventLog.topics
+        event.data,
+        event.topics
       ) as [string, BytesLike, ComposableCoW.ProofStruct];
 
       // First need to flush the owner's conditional orders that do not have the merkle root set
@@ -172,7 +168,7 @@ async function decodeAndAddOrder(
             owner,
             toConditionalOrderParams(decodedOrder[1]),
             { merkleRoot: root, path: decodedOrder[0] },
-            eventLog.address,
+            event.address,
             event.blockNumber,
             context
           );

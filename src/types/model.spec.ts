@@ -1,7 +1,6 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Level } from "level";
 import { setGlobalAdapter } from "@cowprotocol/cow-sdk";
 import { ConditionalOrder as SdkOrder } from "@cowprotocol/sdk-composable";
 import { EthersV5Adapter } from "@cowprotocol/sdk-ethers-v5-adapter";
@@ -31,15 +30,6 @@ const orderUid = (validTo: number, digestByte = "aa"): string =>
   validTo.toString(16).padStart(8, "0");
 
 const NOW = 1_784_857_003;
-
-const conditionalOrder = (orders: string[]): ConditionalOrder => ({
-  id: "0x01",
-  tx: "0x02",
-  proof: null,
-  composableCow: "0x03",
-  params: { handler: "0x04", salt: "0x05", staticInput: "0x" },
-  orders: new Map(orders.map((uid) => [uid, OrderStatus.SUBMITTED])),
-});
 
 describe("pruneExpiredOrders", () => {
   const ordersWith = (uids: string[]): Map<OrderUid, OrderStatus> =>
@@ -93,6 +83,15 @@ describe("pruneExpiredOrders", () => {
 });
 
 describe("Registry.prune", () => {
+  const conditionalOrder = (orders: string[]): ConditionalOrder =>
+    ({
+      id: "0x01",
+      tx: "0x02",
+      proof: null,
+      composableCow: "0x03",
+      orders: new Map(orders.map((uid) => [uid, OrderStatus.SUBMITTED])),
+    } as unknown as ConditionalOrder);
+
   const registryWith = (owners: ConditionalOrder[][]): Registry =>
     new Registry(
       new Map(
@@ -121,25 +120,29 @@ describe("Registry.prune", () => {
 });
 
 describe("Registry.write", () => {
-  let directory: string;
-  let db: Level<string, string>;
-  let storage: DBService;
+  type FakeBatch = {
+    put: jest.Mock;
+    del: jest.Mock;
+    write: jest.Mock;
+  };
 
-  beforeEach(async () => {
-    directory = await mkdtemp(join(tmpdir(), "watchtower-registry-"));
-    db = new Level(directory, { valueEncoding: "json" });
-    storage = { getDB: () => db } as unknown as DBService;
-    await db.open();
-  });
-
-  afterEach(async () => {
-    await db.close();
-    await rm(directory, { recursive: true, force: true });
-  });
+  const fakeBatch = (): FakeBatch => {
+    const batch: FakeBatch = {
+      put: jest.fn(() => batch),
+      del: jest.fn(() => batch),
+      write: jest.fn(async () => undefined),
+    };
+    return batch;
+  };
 
   // `write()` is called on every CHUNK_SIZE orders, so it must stay cheap.
   // Pruning is a whole-registry scan and belongs to the once-per-block caller.
   it("does not prune, leaving that to the once-per-block caller", async () => {
+    const batch = fakeBatch();
+    const storage = {
+      getDB: () => ({ batch: () => batch }),
+    } as unknown as DBService;
+
     const expired = orderUid(NOW - 1, "44");
     const live = orderUid(NOW + 600, "55");
     const order = {
@@ -161,23 +164,50 @@ describe("Registry.write", () => {
 
     expect([...order.orders.keys()]).toEqual([expired, live]);
   });
+});
 
-  it("opens a new registry only when the database read succeeded", async () => {
-    expect((await Registry.load(storage, "1", 1)).numOrders).toBe(0);
-    const failed = {
-      getDB: () => ({
-        getMany: () => Promise.reject(new Error("disk read failed")),
-      }),
-    } as unknown as DBService;
-    await expect(Registry.dump(failed, "1")).rejects.toThrow(
-      "disk read failed"
-    );
-    await expect(Registry.load(failed, "1", 1)).rejects.toThrow(
-      "disk read failed"
-    );
+describe("Registry persistence", () => {
+  let directory: string;
+  let storage: DBService;
+  const load = () => Registry.load(storage, "1", 1);
+  const dump = () => Registry.dump(storage, "1");
+  const put = (key: string, value: string) => storage.getDB().put(key, value);
+
+  beforeAll(async () => {
+    directory = await mkdtemp(join(tmpdir(), "watchtower-registry-"));
+    storage = DBService.getInstance(directory);
   });
 
-  it("restores and migrates an order from a pre-versioned database backup", async () => {
+  beforeEach(async () => {
+    await storage.open();
+    await storage.getDB().clear();
+  });
+
+  afterAll(async () => {
+    await storage.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  it("returns an empty registry only after a successful read", async () => {
+    expect((await load()).numOrders).toBe(0);
+    expect(JSON.parse(await dump())).toEqual({ dataType: "Map", value: [] });
+
+    await storage.close();
+    const closed = { code: "LEVEL_DATABASE_NOT_OPEN" };
+    await expect(load()).rejects.toMatchObject(closed);
+    await expect(dump()).rejects.toMatchObject(closed);
+  });
+
+  it.each([
+    ["LAST_PROCESSED_BLOCK_1", '{"number":42}'],
+    ["CONDITIONAL_ORDER_REGISTRY_VERSION_1", "2"],
+  ])("rejects %s without its orders", async (key, value) => {
+    await put(key, value);
+    await expect(load()).rejects.toThrow("Missing order registry");
+    await expect(dump()).rejects.toThrow("Missing order registry");
+  });
+
+  it("restores pre-versioned orders with their checkpoint", async () => {
     setGlobalAdapter(
       new EthersV5Adapter({ provider: new providers.StaticJsonRpcProvider() })
     );
@@ -187,45 +217,39 @@ describe("Registry.write", () => {
       salt: constants.HashZero,
       staticInput: "0x",
     };
-    const legacy = {
-      ...conditionalOrder([]),
-      id: undefined,
-      params,
-      orders: { dataType: "Map", value: [] },
+    const orders = {
+      dataType: "Set",
+      value: [{ params, orders: { dataType: "Map", value: [] } }],
     };
-    const backup = {
-      dataType: "Map",
-      value: [[owner, { dataType: "Set", value: [legacy] }]],
-    };
-    await db.put("CONDITIONAL_ORDER_REGISTRY_1", JSON.stringify(backup));
+    const block = { number: 42, hash: "0x42", timestamp: NOW };
+    const backup = { dataType: "Map", value: [[owner, orders]] };
+    await put("CONDITIONAL_ORDER_REGISTRY_1", JSON.stringify(backup));
+    await put("LAST_PROCESSED_BLOCK_1", JSON.stringify(block));
 
-    const registry = await Registry.load(storage, "1", 1);
+    const read = jest.spyOn(storage.getDB(), "getMany");
+    const registry = await load();
+    expect(read).toHaveBeenCalledWith(
+      expect.arrayContaining([
+        "CONDITIONAL_ORDER_REGISTRY_1",
+        "LAST_PROCESSED_BLOCK_1",
+      ])
+    );
+    read.mockRestore();
     const id = SdkOrder.leafToId(params);
+    expect(registry.lastProcessedBlock).toEqual(block);
     expect(registry.ownerOrders.get(owner)).toEqual(
-      new Set([{ ...legacy, id, orders: new Map() }])
+      new Set([{ id, params, orders: new Map() }])
     );
-    expect(await Registry.dump(storage, "1")).toContain(id);
+    expect(await dump()).toContain(id);
+  });
+
+  it.each([
+    ["LAST_NOTIFIED_ERROR_1", "invalid", "Invalid last notified error"],
+    ["LAST_PROCESSED_BLOCK_1", "{}", "Invalid saved block"],
+  ])("rejects corrupt %s during startup", async (key, value, message) => {
+    const registry = await load();
     await registry.write();
-    expect(await db.get("CONDITIONAL_ORDER_REGISTRY_VERSION_1")).toBe("2");
-  });
-
-  it("refuses a checkpoint without the orders it belongs to", async () => {
-    await db.put("LAST_PROCESSED_BLOCK_1", JSON.stringify({ number: 42 }));
-    await expect(Registry.load(storage, "1", 1)).rejects.toThrow(
-      "Missing order registry"
-    );
-  });
-
-  it("stops on an invalid persisted timestamp or checkpoint", async () => {
-    await new Registry(new Map(), storage, "1", null, null).write();
-    await db.put("LAST_NOTIFIED_ERROR_1", "invalid");
-    await expect(Registry.load(storage, "1", 1)).rejects.toThrow(
-      "Invalid last notified error"
-    );
-    await db.del("LAST_NOTIFIED_ERROR_1");
-    await db.put("LAST_PROCESSED_BLOCK_1", "{}");
-    await expect(Registry.load(storage, "1", 1)).rejects.toThrow(
-      "Invalid saved block"
-    );
+    await put(key, value);
+    await expect(load()).rejects.toThrow(message);
   });
 });

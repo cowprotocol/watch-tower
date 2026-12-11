@@ -148,6 +148,32 @@ describe("postDiscreteOrder", () => {
   });
 });
 
+it("applies the owner list and owner policy to restored orders regardless of casing", async () => {
+  const allowed = { id: "allowed" };
+  const other = { id: "other" };
+  const registry = {
+    ownerOrders: new Map([
+      ["0xAbCd", new Set([allowed])],
+      ["0xOther", new Set([other])],
+    ]),
+    prune: () => 0,
+    write: jest.fn(),
+  };
+  const filterPolicy = new FilterPolicy({
+    defaultAction: "DROP",
+    owners: { "0xABCD": "SKIP" },
+  });
+
+  await checkForAndPlaceOrder(
+    { chainId: 1, registry, addresses: ["0xabcd"], filterPolicy } as never,
+    { number: 1, timestamp: 1 } as never
+  );
+
+  expect(registry.ownerOrders.get("0xAbCd")).toContain(allowed);
+  expect(allowed).toHaveProperty("createdAtEpoch", 1);
+  expect(other).not.toHaveProperty("createdAtEpoch");
+});
+
 describe("checkForAndPlaceOrder chunked writes", () => {
   const NOW_EPOCH = 1_784_857_003;
   const expiredUid = (i: number) =>
@@ -213,33 +239,6 @@ describe("checkForAndPlaceOrder chunked writes", () => {
     // updatedCount === 51 actually fired, so the check below is meaningful.
     expect(persisted.length).toBeGreaterThan(1);
     expect(persisted[0]).not.toContain(expiredUid(0));
-  });
-
-  it("only polls registered owners selected by --only-owner, regardless of case", async () => {
-    const registry = buildRegistry([]);
-    const stored = [...registry.ownerOrders.get("0xowner")!];
-    const otherOwner = { ...stored[0], orders: new Map() };
-    registry.ownerOrders.set("0xother", new Set([otherOwner]));
-    await checkForAndPlaceOrder(
-      {
-        chainId: 8453,
-        registry,
-        addresses: ["0xOWNER"],
-        filterPolicy: new FilterPolicy({
-          defaultAction: "DROP",
-          owners: { "0xOWNER": "SKIP" },
-        }),
-        dryRun: true,
-        contract: {},
-        provider: { _isProvider: true },
-        orderBookApi: {},
-        multicall: {},
-      } as never,
-      { number: 1, timestamp: NOW_EPOCH } as never
-    );
-    expect(stored[0].createdAtEpoch).toBe(NOW_EPOCH);
-    expect(otherOwner.createdAtEpoch).toBeUndefined();
-    expect(registry.ownerOrders.get("0xowner")?.size).toBe(ORDER_COUNT);
   });
 
   it("stamps orders that predate createdAtEpoch so their age is knowable", async () => {
