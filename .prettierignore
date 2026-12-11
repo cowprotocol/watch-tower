@@ -1,0 +1,2 @@
+# TypeChain regenerates its bindings from the checked-in ABIs.
+/src/types/generated/
