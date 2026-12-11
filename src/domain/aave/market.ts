@@ -29,6 +29,7 @@ type ProtectorInputs = Awaited<
 >;
 
 export type AaveQuoteInputs = ProtectorInputs & {
+  partialGeneration?: string;
   limits?: {
     version: AaveVersion;
     borrower: string;
@@ -146,11 +147,13 @@ export async function readAaveQuoteInputs(
   protector: AavePositionProtector,
   blockNumber: number,
   deployment?: AaveDeployment,
-  deadline = Date.now() + AAVE_REQUEST_TIMEOUT_MS
+  deadline = Date.now() + AAVE_REQUEST_TIMEOUT_MS,
+  partial = false
 ): Promise<AaveQuoteInputs> {
   // Healthy or empty positions need no further calls. Pin every subsequent read to this same block.
   const inputs = await protector.quoteInputs({ blockTag: blockNumber });
-  if (!needsQuote(inputs)) return inputs;
+  const priceable = needsQuote(inputs);
+  if (!priceable && !partial) return inputs;
 
   if (
     !deployment ||
@@ -164,6 +167,14 @@ export async function readAaveQuoteInputs(
       "Aave Protector code differs from the verified deployment"
     );
 
+  // Even a healthy position can have a live partial parent above its original trigger.
+  const partialGeneration = partial
+    ? (
+        await protector.registrationGeneration({ blockTag: blockNumber })
+      ).toString()
+    : undefined;
+  if (!priceable) return { ...inputs, partialGeneration };
+
   const { portfolio, ...limits } = await readMarketLimits(
     protector,
     inputs,
@@ -171,5 +182,5 @@ export async function readAaveQuoteInputs(
     blockNumber,
     deadline
   );
-  return Object.assign({}, inputs, { limits, portfolio });
+  return { ...inputs, limits, portfolio, partialGeneration };
 }

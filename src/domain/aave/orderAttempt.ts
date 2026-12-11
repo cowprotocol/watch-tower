@@ -75,9 +75,11 @@ function recordOutcome(
   if (state === "accepted" && attempt.state !== "accepted" && labels)
     metrics.orderBookDiscreteOrdersTotal.labels(...labels).inc();
 
-  // Only a pending attempt needs its signed payload to repeat the same POST.
-  const { uid, validTo, terms, fromBlock } = attempt;
-  aave.attempt = { uid, validTo, terms, fromBlock, state };
+  // The signed partial parent stays private until all of its fills are resolved.
+  const { payload, ...metadata } = attempt;
+  aave.attempt = metadata.terms.partial
+    ? { ...metadata, state, payload }
+    : { ...metadata, state };
 }
 
 async function postSavedOrder(

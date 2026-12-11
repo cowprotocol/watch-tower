@@ -51,7 +51,7 @@ afterEach(async () => {
   await rm(directory, { recursive: true, force: true });
 });
 
-async function fixture(dryRun = false) {
+async function fixture(dryRun = false, partial = false) {
   const clock = jest.spyOn(Date, "now").mockReturnValue(now * 1000);
   const provider = new ethers.providers.StaticJsonRpcProvider(
     undefined,
@@ -63,6 +63,9 @@ async function fixture(dryRun = false) {
     triggered: true,
     market: pool,
     filled: 0n,
+    generation: 1 as number | undefined,
+    spent: 0n,
+    closed: false,
     allowance: parseEther("0.25"),
   };
   const input = () =>
@@ -91,6 +94,16 @@ async function fixture(dryRun = false) {
   const replies = new Map(
     Object.entries({
       "quoteInputs()": input,
+      "registrationGeneration()": () => {
+        if (state.generation === undefined)
+          throw Error("Generation unavailable");
+        return encode("uint256", state.generation);
+      },
+      "partialProgress(bytes32)": () =>
+        defaultAbiCoder.encode(
+          ["uint256", "uint256", "bool"],
+          [state.filled, state.spent, state.closed]
+        ),
       "borrower()": () => encode("address", borrower),
       "getConfiguration(address)": () =>
         encode("uint256", (1n << 56n) | (1n << 63n)),
@@ -144,7 +157,7 @@ async function fixture(dryRun = false) {
           receiver: owner,
           feeAmount: 0,
           kind: id(OrderKind.BUY),
-          partiallyFillable: false,
+          partiallyFillable: partial,
           sellTokenBalance: id("erc20"),
           buyTokenBalance: id("erc20"),
         },
@@ -166,7 +179,8 @@ async function fixture(dryRun = false) {
     deploymentBlock: 100,
     pageSize: 100,
     chainId,
-    aaveProtectionHandler: handler,
+    aaveProtectionHandler: partial ? undefined : handler,
+    aavePartialProtectionHandler: partial ? handler : undefined,
     aaveDeployments: {
       [protector]: {
         version: AaveVersion.V3,
@@ -239,8 +253,8 @@ async function fixture(dryRun = false) {
   };
 }
 
-it("recovers an uncertain submission after restart and sends only its original UID and payload", async () => {
-  const f = await fixture();
+it.each([false, true])("resends the same UID (partial %s)", async (partial) => {
+  const f = await fixture(false, partial);
   f.sendOrder.mockRejectedValueOnce(Error("connection closed"));
   await f.poll();
   const original = f.rule().aave?.attempt;
@@ -287,6 +301,44 @@ it("recovers an uncertain submission after restart and sends only its original U
     state: "accepted",
   });
   expect(f.sign).toHaveBeenCalledTimes(1);
+});
+
+it("restores the original parent budget and confirmed intermediate fill after a restart", async () => {
+  const f = await fixture(false, true);
+  await f.poll();
+  const parent = f.rule().aave?.attempt;
+  expect(parent?.payload?.partiallyFillable).toBe(true);
+
+  Object.assign(f.state, { triggered: false, filled: 6000n, spent: 5000n });
+  await f.poll(1);
+  await f.restart();
+  expect(f.rule().aave?.attempt).toMatchObject({
+    uid: parent?.uid,
+    payload: parent?.payload,
+    terms: {
+      sellAmount: parent?.terms.sellAmount,
+      partial: { generation: "1", filled: "6000", spent: "5000" },
+    },
+  });
+
+  f.state.closed = true;
+  await f.poll(2);
+  expect(f.rule().aave?.attempt).toBeUndefined();
+  expect(f.sendOrder).toHaveBeenCalledTimes(1);
+});
+
+it("waits for the generation and retires the old UID after re-registration", async () => {
+  const f = await fixture(false, true);
+  f.state.generation = undefined;
+  await f.poll();
+  expect(f.sendOrder).not.toHaveBeenCalled();
+  f.state.generation = 1;
+  await f.poll(1);
+  expect(f.rule().aave?.attempt?.terms.partial?.generation).toBe("1");
+  f.state.generation = 2;
+  await f.poll(2);
+  expect(f.rule().aave?.attempt).toBeUndefined();
+  expect(f.sendOrder).toHaveBeenCalledTimes(1);
 });
 
 it("previews once in dry run without delaying the first live poll after restart", async () => {

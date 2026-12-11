@@ -16,6 +16,7 @@ export type AaveOrderAttempt = {
       | { version: 3 }
       | { version: 4; collateralReserveId: string; debtReserveId: string }
     );
+    partial?: { generation: string; filled: string; spent: string };
     sellToken: string;
     buyToken: string;
     principal: string;
@@ -24,7 +25,7 @@ export type AaveOrderAttempt = {
   };
 } & (
   | { state: "pending"; payload: OrderCreation }
-  | { state: "accepted" | "lookup-only"; payload?: never }
+  | { state: "accepted" | "lookup-only"; payload?: OrderCreation }
 );
 
 export type AaveRuleState = {
@@ -46,7 +47,11 @@ export function encodeAaveState(
   if (!payloads) return { ...state, attempt: { uid, validTo } };
 
   // A pending POST may already have reached the Orderbook. Keep its exact signed request for retry.
-  if (state.attempt.state === "pending") payloads[uid] = state.attempt.payload;
+  if (state.attempt.state === "pending" || terms.partial) {
+    if (!state.attempt.payload)
+      throw Error(`Missing signed payload for Aave order ${uid}`);
+    payloads[uid] = state.attempt.payload;
+  }
   return {
     ...state,
     attempt: { uid, validTo, state: state.attempt.state, fromBlock, terms },
@@ -91,9 +96,10 @@ function restoreAttempt(
   }
 
   const { uid, state } = attempt;
-  if (state === "accepted" || state === "lookup-only")
+  if (state !== "pending" && state !== "accepted" && state !== "lookup-only")
+    throw new Error("Unknown saved Aave order state");
+  if (state !== "pending" && !attempt.terms.partial)
     return { ...attempt, state };
-  if (state !== "pending") throw new Error("Unknown saved Aave order state");
 
   // A pending request without its matching signature cannot be retried safely.
   const payload = payloads.get(uid);

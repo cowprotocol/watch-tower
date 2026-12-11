@@ -438,7 +438,9 @@ it("encodes the handler quote in Solidity field order", () => {
     "6686a01a7a1921026ec957a6fab32a06ee282b64d5800d4b9d4d721b548ec748",
     "63",
   ];
-  expect(encodeProtectionQuote(order)).toBe(
-    "0x" + words.map((word) => word.padStart(64, "0")).join("")
+  const compact = "0x" + words.map((word) => word.padStart(64, "0")).join("");
+  expect(encodeProtectionQuote(order)).toBe(compact);
+  expect(encodeProtectionQuote(order, { generation: "3", document: "μ" })).toBe(
+    compact + "3".padStart(64, "0") + "cebc"
   );
 });

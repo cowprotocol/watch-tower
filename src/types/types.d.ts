@@ -24,6 +24,10 @@ export interface Config {
      */
     aaveProtectionHandler?: string;
     /**
+     * Handler for verified partial-capable Protectors on this chain.
+     */
+    aavePartialProtectionHandler?: string;
+    /**
      * Verified Protector runtime code hash and adapter version by owner address on this network.
      */
     aaveDeployments?: {

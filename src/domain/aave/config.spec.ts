@@ -39,3 +39,15 @@ it("looks up verified deployments regardless of address case and rejects ambiguo
     "deployment"
   );
 });
+
+it("accepts a separate partial handler and rejects ambiguous capability", () => {
+  const partial = {
+    aavePartialProtectionHandler: handler,
+    owners: [owner],
+    filterPolicy,
+  };
+  expect(readAaveConfig(partial)?.partialHandler).toBe(handler);
+  expect(() => readAaveConfig({ ...config, ...partial })).toThrow(
+    "distinct handlers"
+  );
+});

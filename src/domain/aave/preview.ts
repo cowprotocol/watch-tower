@@ -27,13 +27,23 @@ type ProtectionQuoteInput = {
 };
 
 /** Encodes AavePositionProtection.Quote as the handler's selector-free offchain input. */
-export function encodeProtectionQuote(quote: ProtectionQuoteInput): string {
-  return ethers.utils.defaultAbiCoder.encode(
+export function encodeProtectionQuote(
+  quote: ProtectionQuoteInput,
+  partial?: { generation: string; document: string }
+): string {
+  const compact = ethers.utils.defaultAbiCoder.encode(
     [
       "tuple(address sellToken,address buyToken,uint256 sellAmount,uint256 buyAmount,bytes32 appData,uint32 validTo)",
     ],
     [quote]
   );
+  if (!partial) return compact;
+
+  return ethers.utils.hexConcat([
+    compact,
+    ethers.utils.defaultAbiCoder.encode(["uint256"], [partial.generation]),
+    ethers.utils.toUtf8Bytes(partial.document),
+  ]);
 }
 
 /**
@@ -60,7 +70,12 @@ export async function prepareAaveOrder(
 ) {
   const { order } = quote;
 
-  const offchainInput = encodeProtectionQuote(order);
+  const offchainInput = encodeProtectionQuote(
+    order,
+    quote.partialGeneration === undefined
+      ? undefined
+      : { generation: quote.partialGeneration, document: quote.appData }
+  );
   const previewTimeout = aaveRequestTimeout(deadline);
 
   // Use the same block for the position read and the order preview.

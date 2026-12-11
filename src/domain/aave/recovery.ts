@@ -18,6 +18,7 @@ import type { AaveQuoteInputs } from "./position";
 import { aaveRequestTimeout } from "./quote";
 import { matchesSavedOrder, savedTermsFit, validSignature } from "./savedOrder";
 import { readSettlement } from "./settlement";
+import { readPartialStatus } from "./partialRecovery";
 
 export type RecoveryContext = {
   context: ChainContext;
@@ -88,6 +89,58 @@ export async function recoverOrder(
     blockNumber,
   });
 
+  const closeOrder = async (
+    tracked: AaveOrderAttempt,
+    filled: boolean,
+    reason: string
+  ) => {
+    if (filled) {
+      // Reporting is best effort. A failing market RPC cannot undo a confirmed fill.
+      try {
+        const timeout = aaveRequestTimeout(deadline);
+        const position = await withTimeout(
+          positionAfterFill(poll, tracked),
+          timeout,
+          "Aave position after fill"
+        );
+        log.info("Aave position after confirmed fill", {
+          uid: tracked.uid,
+          ...tracked.terms.position,
+          ...position,
+        });
+      } catch (error) {
+        log.warn("Confirmed Aave fill with unavailable position data", {
+          uid: tracked.uid,
+          reason: aaveErrorReason(error),
+        });
+      }
+    }
+    delete state.attempt;
+    delete state.previousMiss;
+    return retry(reason);
+  };
+
+  // A parent with an intermediate fill stays live even after the position rises above the trigger.
+  if (previous.terms.partial) {
+    const status = await readPartialStatus(
+      poll,
+      previous,
+      previous.terms.partial
+    );
+    if (status === "closed")
+      return closeOrder(
+        previous,
+        previous.terms.partial.filled !== "0",
+        "Partial order closed. Check the standing rule again."
+      );
+    if (status === "unverified")
+      return retry("Waiting for matching partial settlement evidence");
+    if (status === "filled") {
+      state.attempt = { ...previous, state: "accepted" };
+      return retry(`Tracking partially filled Aave order ${previous.uid}`);
+    }
+  }
+
   // A missing Orderbook entry permits a resend only after rechecking the
   // original payload and the current registration at this block.
   const registrationTx = rule.tx;
@@ -135,30 +188,10 @@ export async function recoverOrder(
     if (!evidence.filled.isZero()) {
       if (!evidence.filled.eq(tracked.terms.buyAmount))
         return retry("Aave settlement amount differs from the saved full BUY");
-
-      // Reporting is best effort. A failing market RPC cannot undo a confirmed fill.
-      try {
-        const timeout = aaveRequestTimeout(deadline);
-        const position = await withTimeout(
-          positionAfterFill(poll, tracked),
-          timeout,
-          "Aave position after fill"
-        );
-        log.info("Aave position after confirmed fill", {
-          uid: tracked.uid,
-          ...tracked.terms.position,
-          ...position,
-        });
-      } catch (error) {
-        log.warn("Confirmed Aave fill with unavailable position data", {
-          uid: tracked.uid,
-          reason: aaveErrorReason(error),
-        });
-      }
     }
-    delete state.attempt;
-    delete state.previousMiss;
-    return retry(
+    return closeOrder(
+      tracked,
+      !evidence.filled.isZero(),
       `Aave order ${tracked.uid} ${
         evidence.filled.isZero() ? "invalidated" : "filled"
       }. Check the standing rule again.`

@@ -114,6 +114,7 @@ export class ChainContext {
   readonly watchdogTimeout: number;
   readonly addresses?: string[];
   readonly aaveProtectionHandler?: string;
+  readonly aavePartialProtectionHandler?: string;
   readonly aaveDeployments?: Record<string, AaveDeployment>;
   readonly processEveryNumBlocks: number;
 
@@ -153,6 +154,7 @@ export class ChainContext {
     this.addresses = owners;
     const aave = readAaveConfig(options);
     this.aaveProtectionHandler = aave?.handler;
+    this.aavePartialProtectionHandler = aave?.partialHandler;
     this.aaveDeployments = aave?.deployments;
 
     this.provider = provider;
@@ -392,7 +394,7 @@ export class ChainContext {
 
     // If one-shot, return
     if (oneShot) {
-      if (this.aaveProtectionHandler)
+      if (this.aaveProtectionHandler || this.aavePartialProtectionHandler)
         await checkForAndPlaceOrder(this, currentBlock);
       return;
     }

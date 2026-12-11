@@ -4,18 +4,32 @@ import { AaveVersion, type AaveDeployment } from "./market";
 
 export function readAaveConfig({
   aaveProtectionHandler,
+  aavePartialProtectionHandler,
   aaveDeployments,
   owners,
   filterPolicy,
 }: Pick<
   ContextOptions,
-  "aaveProtectionHandler" | "aaveDeployments" | "owners" | "filterPolicy"
+  | "aavePartialProtectionHandler"
+  | "aaveProtectionHandler"
+  | "aaveDeployments"
+  | "owners"
+  | "filterPolicy"
 >) {
-  if (!aaveProtectionHandler) return;
+  if (!aaveProtectionHandler && !aavePartialProtectionHandler) return;
 
-  const handler = utils.getAddress(aaveProtectionHandler);
-  if (handler === constants.AddressZero)
-    throw new Error("Aave protection requires a nonzero handler");
+  function handlerAddress(raw?: string) {
+    if (!raw) return;
+    const address = utils.getAddress(raw);
+    if (address === constants.AddressZero)
+      throw Error("Aave protection requires a nonzero handler");
+    return address;
+  }
+  const handler = handlerAddress(aaveProtectionHandler);
+  const partialHandler = handlerAddress(aavePartialProtectionHandler);
+  if (handler === partialHandler)
+    throw Error("Full and partial Aave protection require distinct handlers");
+
   if (
     !owners?.length &&
     !Object.values(filterPolicy.owners ?? {}).includes("ACCEPT")
@@ -37,5 +51,5 @@ export function readAaveConfig({
     deployments[address] = { version, codeHash: codeHash.toLowerCase() };
   }
 
-  return { handler, deployments };
+  return { handler, partialHandler, deployments };
 }
