@@ -8,7 +8,7 @@ import {
 import { ConditionalOrder, OrderStatus, Registry } from "../../types";
 import { WATCHDOG_TIMEOUT_DEFAULT_SECS } from "../../services/chain";
 import { initLogging, withTimeout } from "../../utils";
-import { FilterPolicy } from "./filtering/policy";
+import { FilterAction, FilterPolicy } from "./filtering/policy";
 import { PollResultCode } from "@cowprotocol/sdk-composable";
 
 initLogging({});
@@ -148,6 +148,59 @@ describe("postDiscreteOrder", () => {
   });
 });
 
+describe("stored order owner filters", () => {
+  const configuredOwner = "0x00000000000000000000000000000000000000Ab";
+  const storedOwner = configuredOwner.toLowerCase();
+  const params = { handler: "0xhandler", salt: "0xsalt", staticInput: "0x" };
+
+  it("passes only the stored owner selected by --only-owner to the filter policy", async () => {
+    const storedOrder = { id: "0xid", tx: "0xtx", params };
+    const registry = {
+      ownerOrders: new Map([
+        [storedOwner, new Set([{ ...storedOrder }])],
+        ["0xother", new Set([{ ...storedOrder }])],
+      ]),
+      prune: () => 0,
+      write: jest.fn(),
+    };
+    const preFilter = jest.fn(() => FilterAction.SKIP);
+
+    await checkForAndPlaceOrder(
+      {
+        chainId: 1,
+        registry,
+        addresses: [configuredOwner],
+        filterPolicy: { preFilter },
+      } as never,
+      { number: 1, timestamp: 1 } as never
+    );
+
+    expect(preFilter).toHaveBeenCalledTimes(1);
+    expect(preFilter).toHaveBeenCalledWith(
+      expect.objectContaining({ owner: storedOwner })
+    );
+  });
+
+  it.each([
+    [configuredOwner, storedOwner],
+    [storedOwner, configuredOwner],
+  ])("applies the rule for %s when the stored owner is %s", (rule, owner) => {
+    const policy = new FilterPolicy({
+      defaultAction: "DROP",
+      owners: { [rule]: "ACCEPT" },
+    });
+
+    expect(
+      policy.preFilter({
+        owner,
+        conditionalOrderId: "0xid",
+        transaction: "0xtx",
+        conditionalOrderParams: params,
+      })
+    ).toBe(FilterAction.ACCEPT);
+  });
+});
+
 describe("checkForAndPlaceOrder chunked writes", () => {
   const NOW_EPOCH = 1_784_857_003;
   const expiredUid = (i: number) =>
@@ -213,33 +266,6 @@ describe("checkForAndPlaceOrder chunked writes", () => {
     // updatedCount === 51 actually fired, so the check below is meaningful.
     expect(persisted.length).toBeGreaterThan(1);
     expect(persisted[0]).not.toContain(expiredUid(0));
-  });
-
-  it("only polls registered owners selected by --only-owner, regardless of case", async () => {
-    const registry = buildRegistry([]);
-    const stored = [...registry.ownerOrders.get("0xowner")!];
-    const otherOwner = { ...stored[0], orders: new Map() };
-    registry.ownerOrders.set("0xother", new Set([otherOwner]));
-    await checkForAndPlaceOrder(
-      {
-        chainId: 8453,
-        registry,
-        addresses: ["0xOWNER"],
-        filterPolicy: new FilterPolicy({
-          defaultAction: "DROP",
-          owners: { "0xOWNER": "SKIP" },
-        }),
-        dryRun: true,
-        contract: {},
-        provider: { _isProvider: true },
-        orderBookApi: {},
-        multicall: {},
-      } as never,
-      { number: 1, timestamp: NOW_EPOCH } as never
-    );
-    expect(stored[0].createdAtEpoch).toBe(NOW_EPOCH);
-    expect(otherOwner.createdAtEpoch).toBeUndefined();
-    expect(registry.ownerOrders.get("0xowner")?.size).toBe(ORDER_COUNT);
   });
 
   it("stamps orders that predate createdAtEpoch so their age is knowable", async () => {
