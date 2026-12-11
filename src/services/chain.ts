@@ -111,6 +111,7 @@ export class ChainContext {
   readonly dryRun: boolean;
   readonly watchdogTimeout: number;
   readonly addresses?: string[];
+  readonly aaveProtectionHandler?: string;
   readonly processEveryNumBlocks: number;
 
   private sync: ChainSync;
