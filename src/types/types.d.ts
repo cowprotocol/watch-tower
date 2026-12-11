@@ -19,6 +19,19 @@ export interface Config {
     processEveryNumBlocks?: number;
     orderBookApi?: string;
     pageSize?: number;
+    /**
+     * Enables Aave protection for this network’s configured handler and explicitly allowed protector owners.
+     */
+    aaveProtectionHandler?: string;
+    /**
+     * Verified Protector runtime code hash and adapter version by owner address on this network.
+     */
+    aaveDeployments?: {
+      [k: string]: {
+        version: 3 | 4;
+        codeHash: string;
+      };
+    };
     filterPolicy: {
       defaultAction: FilterAction;
       conditionalOrderIds?: {
