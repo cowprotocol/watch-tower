@@ -1,9 +1,11 @@
+import { MULTICALL3 } from "../../utils/contracts";
 import { ethers } from "ethers";
 import { abi as erc20Abi } from "@cowprotocol/contracts/lib/contracts/IERC20.json";
 import {
   AavePositionProtector__factory,
   AaveV3Pool__factory,
   AaveV4Spoke__factory,
+  Multicall3__factory,
   AaveV4Hub__factory,
   AaveV4Oracle__factory,
 } from "../../types";
@@ -64,7 +66,7 @@ const address = (value: number) =>
 const signedCode = "0x6000";
 const BLOCK = 123;
 
-function marketReader(version: AaveVersion) {
+function marketReader(version: AaveVersion, failure?: "short" | "failed") {
   const provider = new ethers.providers.StaticJsonRpcProvider(undefined, 1);
   const protector = AavePositionProtector__factory.connect(
     address(4),
@@ -93,6 +95,7 @@ function marketReader(version: AaveVersion) {
   const hub = AaveV4Hub__factory.createInterface();
   const token = new ethers.utils.Interface(erc20Abi);
   let failV4 = false;
+  const batches: number[] = [];
 
   // Route by destination and selector so reading the wrong Pool, Hub or block fails the test.
   type Reply = (args: ethers.utils.Result) => unknown[];
@@ -143,13 +146,13 @@ function marketReader(version: AaveVersion) {
     });
   } else {
     serve(market, spoke, {
-      getReserveCount: () => [3],
+      getReserveCount: () => [65],
       ORACLE: () => [oracle],
       getReserve: ([reserveId]) => {
         const id = reserveId.toNumber();
         return [
           {
-            underlying: [sell, buy, address(11)][id],
+            underlying: [sell, buy][id] ?? address(11),
             hub: id === 1 ? debtHub : collateralHub,
             assetId: id,
             decimals: 2,
@@ -159,7 +162,6 @@ function marketReader(version: AaveVersion) {
           },
         ];
       },
-      getUserReserveStatus: ([id]) => [!id.eq(1), !id.isZero()],
       getUserSuppliedAssets: () => [101],
       getUserTotalDebt: () => [29],
       getDynamicReserveConfig: ([, configKey]) => {
@@ -167,6 +169,28 @@ function marketReader(version: AaveVersion) {
         return [
           { collateralFactor: 7500, maxLiquidationBonus: 0, liquidationFee: 0 },
         ];
+      },
+    });
+    serve(MULTICALL3, Multicall3__factory.createInterface(), {
+      aggregate3Value: ([calls]) => {
+        batches.push(calls.length);
+        const results = calls.map(
+          (call: { target: string; callData: string }) => {
+            expect(call.target).toBe(market);
+            const [id, owner] = spoke.decodeFunctionData(
+              "getUserReserveStatus",
+              call.callData
+            );
+            expect(owner).toBe(ethers.utils.getAddress(borrower));
+            const flags = [id.eq(0) || id.eq(2), id.eq(1) || id.eq(64)];
+            return [
+              failure !== "failed" || !id.eq(64),
+              spoke.encodeFunctionResult("getUserReserveStatus", flags),
+            ];
+          }
+        );
+        if (failure === "short") results.pop();
+        return [results];
       },
     });
     serve(oracle, AaveV4Oracle__factory.createInterface(), {
@@ -191,6 +215,7 @@ function marketReader(version: AaveVersion) {
   return {
     load: () => readAaveQuoteInputs(protector, BLOCK, deployment),
     code,
+    batches,
     failReserveRead: () => {
       failV4 = true;
     },
@@ -210,6 +235,7 @@ it("uses the lender's flash liquidity and the position Pool's withdrawal liquidi
 it("values all V4 positions with refreshed collateral factors and reads each selected asset's Hub", async () => {
   const reader = marketReader(AaveVersion.V4);
   const inputs = await reader.load();
+  expect(reader.batches).toEqual([32, 32, 1]);
   expect(inputs.portfolio).toEqual({
     collateralReserveId: "0",
     debtReserveId: "1",
@@ -232,3 +258,12 @@ it("rejects missing V4 reserve IDs and unverified Protector code", async () => {
   reader.code.mockResolvedValue("0x6001");
   await expect(reader.load()).rejects.toThrow("verified deployment");
 });
+
+it.each(["short", "failed"] as const)(
+  "rejects a %s V4 reserve batch",
+  async (failure) => {
+    await expect(marketReader(AaveVersion.V4, failure).load()).rejects.toThrow(
+      "reserve statuses"
+    );
+  }
+);

@@ -1,3 +1,4 @@
+import * as protection from "./poller";
 import { computeOrderUid, Order, OrderKind } from "@cowprotocol/contracts";
 import { setGlobalAdapter } from "@cowprotocol/cow-sdk";
 import { EthersV5Adapter } from "@cowprotocol/sdk-ethers-v5-adapter";
@@ -362,4 +363,49 @@ it("routes an ordinary order through its own poller while exposing an Aave failu
     reason: expect.stringMatching(/trigger/i),
   });
   expect(f.sendOrder).not.toHaveBeenCalled();
+});
+
+it("limits concurrent owners and keeps a TWAP between the preceding and following Aave owners", async () => {
+  const f = await fixture();
+  const [b, c, twap, d] = [10, 11, 12, 13].map(address);
+  Object.assign(f.context, {
+    aavePollingConcurrency: 2,
+    addresses: [protector, b, c, twap, d],
+  });
+  const first = f.rule();
+  f.context.registry.ownerOrders.set(
+    protector,
+    new Set([first, { ...first, tx: id("second") }])
+  );
+  for (const owner of [b, c, twap, d])
+    await f.register(owner, owner === twap ? address(20) : handler);
+
+  const visits: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const next = {
+    result: PollResultCode.TRY_NEXT_BLOCK,
+    reason: "test",
+  } as const;
+  jest
+    .spyOn(protection, "pollAaveProtection")
+    .mockImplementation(async ({ owner, rule }) => {
+      visits.push(rule.tx === id("second") ? "second" : owner.toLowerCase());
+      await gate;
+      return next;
+    });
+  jest.spyOn(ordinary, "pollConditionalOrder").mockImplementation(async () => {
+    visits.push(twap);
+    return next;
+  });
+
+  const run = f.poll();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const started = [...visits];
+  release();
+  await run;
+  expect(started).toEqual([protector, b]);
+  expect(visits).toEqual([protector, b, "second", c, twap, d]);
 });
