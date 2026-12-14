@@ -237,11 +237,8 @@ export class Registry {
     network: string,
     genesisBlockNumber: number
   ): Promise<Registry> {
-    const { ownerOrders, savedError, savedBlock } = await readRegistrySnapshot(
-      storage,
-      network,
-      { genesisBlockNumber }
-    );
+    const { ownerOrders, savedError, savedBlock, numOrders } =
+      await readRegistrySnapshot(storage, network, { genesisBlockNumber });
     const lastNotifiedError =
       savedError === undefined ? null : new Date(savedError);
     const lastProcessedBlock: RegistryBlock | null =
@@ -254,12 +251,7 @@ export class Registry {
     )
       throw new Error(`Invalid saved block for network ${network}`);
 
-    // Return registry (on its latest version)
     metrics.activeOwnersTotal.labels(network).set(ownerOrders.size);
-    const numOrders = Array.from(ownerOrders.values()).reduce(
-      (acc, o) => acc + o.size,
-      0
-    );
     metrics.activeOrdersTotal.labels(network).set(numOrders);
 
     return new Registry(
@@ -381,6 +373,7 @@ function replacer(_key: any, value: any) {
   }
 }
 
+/** A checkpoint without its orders would skip registrations on restart. */
 async function readRegistrySnapshot(
   storage: DBService,
   network: string,
@@ -393,7 +386,6 @@ async function readRegistrySnapshot(
   ];
   if (startup) keys.push(LAST_NOTIFIED_ERROR_STORAGE_KEY);
 
-  // Read orders and their checkpoint from the same database snapshot.
   const [savedOrders, storedVersion, savedBlock, savedError] = await storage
     .getDB()
     .getMany(keys.map((key) => getNetworkStorageKey(key, network)));
@@ -415,23 +407,22 @@ async function readRegistrySnapshot(
   ) {
     throw new Error(`Invalid order registry version for network ${network}`);
   }
-  const ordersPerOwner = parseConditionalOrders(savedOrders, version);
+  const ownerOrders = parseConditionalOrders(savedOrders, version);
   if (
-    !(ordersPerOwner instanceof Map) ||
-    Array.from(ordersPerOwner.values()).some(
-      (orders) => !(orders instanceof Set)
-    )
+    !(ownerOrders instanceof Map) ||
+    Array.from(ownerOrders.values()).some((orders) => !(orders instanceof Set))
   )
     throw new Error("Invalid order registry");
 
+  const numOrders = getOrdersCountFromOrdersPerOwner(ownerOrders);
   getLogger({ name: "readRegistrySnapshot" }).info(
     `Data size: ${savedOrders?.length}`,
-    `Owners: ${ordersPerOwner.size}`,
-    `Total orders: ${getOrdersCountFromOrdersPerOwner(ordersPerOwner)}`,
+    `Owners: ${ownerOrders.size}`,
+    `Total orders: ${numOrders}`,
     `Network: ${network}`
   );
 
-  return { ownerOrders: ordersPerOwner, savedBlock, savedError };
+  return { ownerOrders, savedBlock, savedError, numOrders };
 }
 
 function parseConditionalOrders(
