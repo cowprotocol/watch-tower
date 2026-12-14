@@ -185,8 +185,7 @@ export async function checkForAndPlaceOrder(
   blockTimestampOverride?: number
 ) {
   const { chainId, registry, filterPolicy, addresses } = context;
-  const allowedOwners =
-    addresses && new Set(addresses.map((address) => address.toLowerCase()));
+  const isSelected = policy.selectedOwners(addresses);
   const { ownerOrders, numOrders, numOwners } = registry;
 
   const blockNumber = blockNumberOverride || block.number;
@@ -219,7 +218,7 @@ export async function checkForAndPlaceOrder(
   }
 
   for (const [owner, conditionalOrders] of ownerOrders.entries()) {
-    if (allowedOwners && !allowedOwners.has(owner.toLowerCase())) continue;
+    if (!isSelected(owner)) continue;
     ownerCounter++;
     const log = getLogger({
       ...loggerParams,

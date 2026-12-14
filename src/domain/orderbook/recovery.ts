@@ -2,20 +2,13 @@ import { OrderBookApiError } from "@cowprotocol/sdk-order-book";
 import { constants as httpStatus } from "node:http2";
 
 export const DEFAULT_ORDERBOOK_RETRY_SECONDS = 30;
-/** Describe an Orderbook error without discarding its HTTP status. */
-export function apiErrorReason(error: unknown) {
-  if (error instanceof OrderBookApiError) {
-    return `HTTP ${error.response.status} ${JSON.stringify(error.body)}`;
-  }
-  return error instanceof Error ? error.message : String(error);
-}
 
-/** Use the later of block time and the wall clock for admission deadlines. */
+/** Admission uses the later clock in seconds. Settlement still follows block time. */
 export function orderBookTime(blockTimestamp: number) {
   return Math.max(blockTimestamp, Math.floor(Date.now() / 1000));
 }
 
-/** Respect Retry-After, clipped to the lifetime of the operation being retried. */
+/** Return the earliest retry time in Unix seconds, capped at the caller's deadline. */
 export function retryAfterEpoch(
   error: unknown,
   blockTimestamp: number,
@@ -32,13 +25,11 @@ export function retryAfterEpoch(
     return;
   }
   const now = orderBookTime(blockTimestamp);
-  const seconds = /^\d+$/.test(header)
-    ? Number(header)
-    : /[a-z]/i.test(header)
-    ? Math.ceil(Date.parse(header) / 1000) - now
-    : NaN;
-  const delay = Number.isNaN(seconds)
-    ? DEFAULT_ORDERBOOK_RETRY_SECONDS
-    : seconds;
+  let delay = DEFAULT_ORDERBOOK_RETRY_SECONDS;
+  if (/^\d+$/.test(header)) delay = Number(header);
+  else if (/[a-z]/i.test(header)) {
+    const date = Date.parse(header);
+    if (!Number.isNaN(date)) delay = Math.ceil(date / 1000) - now;
+  }
   return Math.min(validUntil, now + Math.max(1, delay));
 }
