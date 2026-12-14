@@ -17,6 +17,12 @@ If running your own watch-tower instance, you will need the following:
 
 **NOTE**: The `pageSize` option is used to specify the number of blocks to fetch from the blockchain when querying historical events (`eth_getLogs`). The default is `5000`, which is the maximum number of blocks that can be fetched in a single request from Infura. If you are running the watch-tower against your own RPC, you may want to set this to `0` to fetch all blocks in one request, as opposed to paging requests.
 
+### Aave protection
+
+To enable polling on a network, set `aaveProtectionHandler` and select each Protector address with `--only-owner` or an explicit `ACCEPT` in `filterPolicy.owners`. Use the Protector's address here, not the borrower's.
+
+For each Protector, set `aaveDeployments` at that address to its `version` (3 or 4) and `codeHash` (Keccak-256 of the deployed runtime bytecode). Watchtower checks the code before pricing. A dry run previews the order without submitting it.
+
 ### Docker
 
 The preferred method of deployment is using `docker`. The watch-tower is available as a docker image on [GitHub](https://github.com/cowprotocol/watch-tower/pkgs/container/watch-tower). The tags available are:

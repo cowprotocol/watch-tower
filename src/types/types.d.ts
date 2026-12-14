@@ -19,6 +19,19 @@ export interface Config {
     processEveryNumBlocks?: number;
     orderBookApi?: string;
     pageSize?: number;
+    /**
+     * Handler address for explicitly selected Protectors. Omit to disable Aave polling.
+     */
+    aaveProtectionHandler?: string;
+    /**
+     * Map each Protector address to its Aave version and runtime code hash.
+     */
+    aaveDeployments?: {
+      [k: string]: {
+        version: 3 | 4;
+        codeHash: string;
+      };
+    };
     filterPolicy: {
       defaultAction: FilterAction;
       conditionalOrderIds?: {
