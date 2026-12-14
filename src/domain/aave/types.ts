@@ -53,4 +53,8 @@ export type AaveOrderAttempt =
     });
 
 /** State that survives between polls of one standing protection rule. */
-export type AaveRuleState = { attempt?: AaveOrderAttempt };
+export type AaveRuleState = {
+  attempt?: AaveOrderAttempt;
+  /** Consecutive expired orders only count while this pair still needs protection. */
+  previousMiss?: string;
+};
