@@ -33,7 +33,7 @@ export class FilterPolicy {
   constructor(config: Config["networks"][number]["filterPolicy"]) {
     this.config = {
       defaultAction: FilterAction[config.defaultAction],
-      owners: this.convertToMap(config.owners),
+      owners: this.convertToMap(config.owners, true),
       handlers: this.convertToMap(config.handlers),
       transactions: this.convertToMap(config.transactions),
       conditionalOrderIds: this.convertToMap(config.conditionalOrderIds),
@@ -67,7 +67,7 @@ export class FilterPolicy {
     const action =
       programmaticOrderIds.get(programmaticOrderId) ||
       transactions.get(transaction) ||
-      owners.get(owner) ||
+      owners.get(owner.toLowerCase()) ||
       handlers.get(conditionalOrderParams.handler);
 
     if (action) {
@@ -77,13 +77,14 @@ export class FilterPolicy {
     return this.config.defaultAction;
   }
 
-  private convertToMap(object?: {
-    [k: string]: FilterActionSchema;
-  }): Map<string, FilterAction> {
+  private convertToMap(
+    object?: { [k: string]: FilterActionSchema },
+    normalizeAddress = false
+  ): Map<string, FilterAction> {
     return object
       ? new Map(
           Object.entries(object).map(([key, value]) => [
-            key,
+            normalizeAddress ? key.toLowerCase() : key,
             FilterAction[value],
           ])
         )
