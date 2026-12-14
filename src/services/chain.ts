@@ -12,7 +12,6 @@ import { checkForAndPlaceOrder } from "../domain/polling";
 import { policy } from "../domain/polling/filtering";
 import {
   ComposableCoW,
-  ConditionalOrderCreatedEvent,
   ContextOptions,
   Multicall3,
   Multicall3__factory,
@@ -112,6 +111,7 @@ export class ChainContext {
   readonly dryRun: boolean;
   readonly watchdogTimeout: number;
   readonly addresses?: string[];
+  readonly aaveProtectionHandler?: string;
   readonly processEveryNumBlocks: number;
 
   private sync: ChainSync;
@@ -313,18 +313,19 @@ export class ChainContext {
         }
 
         // Get relevant block numbers to process (the ones with relevant events)
-        const eventsByBlock = events.reduce<
-          Record<number, ConditionalOrderCreatedEvent[]>
-        >((acc, event) => {
-          const events = acc[event.blockNumber];
-          if (events) {
-            events.push(event);
-          } else {
-            acc[event.blockNumber] = [event];
-          }
+        const eventsByBlock = events.reduce<Record<number, providers.Log[]>>(
+          (acc, event) => {
+            const events = acc[event.blockNumber];
+            if (events) {
+              events.push(event);
+            } else {
+              acc[event.blockNumber] = [event];
+            }
 
-          return acc;
-        }, {});
+            return acc;
+          },
+          {}
+        );
 
         // Process blocks in order
         const blockNumbers = Object.keys(eventsByBlock).map(Number);
@@ -578,7 +579,7 @@ export class ChainContext {
 async function processBlockEvent(
   context: ChainContext,
   block: providers.Block,
-  events: ConditionalOrderCreatedEvent[],
+  events: providers.Log[],
   blockNumberOverride?: number,
   blockTimestampOverride?: number
 ) {
@@ -677,7 +678,7 @@ async function processBlockAndPersist(params: {
   context: ChainContext;
   block?: providers.Block;
   blockNumber: number;
-  events: ConditionalOrderCreatedEvent[];
+  events: providers.Log[];
   currentBlock?: providers.Block;
   log: LoggerWithMethods;
   provider: ethers.providers.Provider;
@@ -703,12 +704,13 @@ async function processBlockAndPersist(params: {
   }
 }
 
-async function pollContractForEvents(
+/** Read registration logs for the selected owners, retaining the emitter and transaction for validation. */
+export async function pollContractForEvents(
   fromBlock: number,
   toBlock: number | "latest",
-  context: ChainContext,
-  log: LoggerWithMethods
-): Promise<ConditionalOrderCreatedEvent[]> {
+  context: Pick<ChainContext, "provider" | "chainId" | "addresses">,
+  log: Pick<LoggerWithMethods, "error">
+): Promise<providers.Log[]> {
   const { provider, chainId, addresses } = context;
   const composableCow = composableCowContract(provider, chainId);
   const eventName = "ConditionalOrderCreated(address,(address,bytes32,bytes))";
@@ -720,29 +722,25 @@ async function pollContractForEvents(
     topics: [topic],
   });
 
-  return logs.reduce<ConditionalOrderCreatedEvent[]>((acc, event) => {
+  const isSelected = policy.selectedOwners(addresses);
+  return logs.filter((event) => {
     try {
-      const decoded = composableCow.interface.decodeEventLog(
+      // decodeEventLog returns the fields directly. The raw RPC log has no args property.
+      const { owner } = composableCow.interface.decodeEventLog(
         topic,
         event.data,
         event.topics
-      ) as unknown as ConditionalOrderCreatedEvent;
-
-      if (!addresses || addresses.includes(decoded.args.owner)) {
-        acc.push({
-          ...decoded,
-          ...event,
-        });
-      }
+      );
+      return isSelected(owner);
     } catch (error) {
       log.error(
         "Failed to decode ConditionalOrderCreated RPC log",
         { fromBlock, toBlock, rpcLog: event },
         error
       );
+      return false;
     }
-    return acc;
-  }, []);
+  });
 }
 
 function _formatResult(result: boolean) {

@@ -2,15 +2,14 @@ import {
   ConditionalOrder,
   ConditionalOrderParams,
 } from "@cowprotocol/sdk-composable";
-import { BytesLike, ethers } from "ethers";
+import { BytesLike, ethers, providers } from "ethers";
 
 import { ChainContext } from "../../services/chain";
 import {
   ComposableCoW,
   ComposableCoW__factory,
-  ConditionalOrderCreatedEvent,
+  type ConditionalOrder as StoredRule,
   IConditionalOrder,
-  MerkleRootSetEvent,
   Owner,
   Proof,
   Registry,
@@ -22,9 +21,17 @@ import {
   metrics,
   toConditionalOrderParams,
 } from "../../utils";
+import { AaveRegistration } from "../aave/registration";
 import { policy } from "../polling/filtering";
 
 const composableCow = ComposableCoW__factory.createInterface();
+
+/** A rule edit needs a registry write, but only a new rule increments the order count. */
+enum RegistrationResult {
+  Skipped,
+  Added,
+  Refreshed,
+}
 
 /**
  * Process a new order event for `ComposableCoW` contract:
@@ -36,7 +43,7 @@ const composableCow = ComposableCoW__factory.createInterface();
  */
 export async function processNewOrderEvent(
   context: ChainContext,
-  event: ConditionalOrderCreatedEvent
+  event: providers.Log
 ) {
   const { chainId, registry } = context;
 
@@ -49,40 +56,24 @@ export async function processNewOrderEvent(
       blockNumber: event.blockNumber,
     });
 
-    // Process the logs
-    let hasErrors = false;
-    let numContractsAdded = 0;
+    const { error, result } = await decodeAndAddOrder(event, context);
 
-    const { error, added } = await decodeAndAddOrder(event, context);
-
-    if (added) {
-      const network = context.chainId.toString();
-      metrics.ownersTotal.labels(network).inc();
-      metrics.activeOrdersTotal.labels(network).inc();
-      numContractsAdded++;
-    } else {
-      log.error(
-        `Failed to register Smart Order from tx ${tx} on block ${blockNumber}. Error: ${error}`
-      );
-    }
-
-    hasErrors ||= error;
-
-    if (numContractsAdded > 0) {
-      log.debug(`Added ${numContractsAdded} conditional orders`);
-
-      // Write the registry to disk. Don't catch errors, let them bubble up
-      await registry.write();
-
-      // Throw execution error if there was at least one error
-      if (hasErrors) {
-        throw Error("Error adding conditional order. Event: " + event);
-      }
-    } else {
+    if (result === RegistrationResult.Skipped) {
       log.info(
         `No conditional order added for tx ${tx} on block ${blockNumber}`
       );
+      return;
     }
+
+    if (result === RegistrationResult.Added) {
+      const network = context.chainId.toString();
+      metrics.ownersTotal.labels(network).inc();
+      metrics.activeOrdersTotal.labels(network).inc();
+    }
+
+    // Save edits too. Otherwise a restart brings back the previous poll schedule.
+    await registry.write();
+    if (error) throw Error("Error adding conditional order. Event: " + event);
   };
 
   await metrics.measureTime({
@@ -95,10 +86,11 @@ export async function processNewOrderEvent(
   });
 }
 
+/** Decode a direct registration or the rules included in a Merkle root update. */
 async function decodeAndAddOrder(
-  event: ConditionalOrderCreatedEvent | MerkleRootSetEvent,
+  event: providers.Log,
   context: ChainContext
-): Promise<{ error: boolean; added: boolean }> {
+): Promise<{ error: boolean; result: RegistrationResult }> {
   const { chainId, registry } = context;
   const log = getLogger({
     name: "decodeAndAddOrder",
@@ -107,45 +99,41 @@ async function decodeAndAddOrder(
   });
   const { transactionHash: tx } = event;
   const { network } = registry;
-  let added = false;
+  let result = RegistrationResult.Skipped;
 
   try {
-    // Check if the log is a ConditionalOrderCreated event
     if (
       event.topics[0] === composableCow.getEventTopic("ConditionalOrderCreated")
     ) {
-      const eventLog = event as ConditionalOrderCreatedEvent;
-      // Decode the log
       const [owner, params] = composableCow.decodeEventLog(
         "ConditionalOrderCreated",
-        eventLog.data,
-        eventLog.topics
+        event.data,
+        event.topics
       ) as [string, IConditionalOrder.ConditionalOrderParamsStruct];
 
-      // Attempt to add the conditional order to the registry
-      added = addOrder(
-        eventLog.transactionHash,
+      // Direct registrations carry no Merkle proof.
+      result = addOrder(
+        event.transactionHash,
         owner,
         toConditionalOrderParams(params),
         null,
-        eventLog.address,
+        event.address,
         event.blockNumber,
         context
       );
-      if (added) {
+      if (result === RegistrationResult.Added) {
         metrics.singleOrdersTotal.labels(network).inc();
       }
     } else if (
-      event.topics[0] == composableCow.getEventTopic("MerkleRootSet")
+      event.topics[0] === composableCow.getEventTopic("MerkleRootSet")
     ) {
-      const eventLog = event as MerkleRootSetEvent;
       const [owner, root, proof] = composableCow.decodeEventLog(
         "MerkleRootSet",
-        eventLog.data,
-        eventLog.topics
+        event.data,
+        event.topics
       ) as [string, BytesLike, ComposableCoW.ProofStruct];
 
-      // First need to flush the owner's conditional orders that do not have the merkle root set
+      // The new root replaces the previous set of Merkle rules for this owner.
       flush(owner, root, registry);
 
       // Only continue processing if the proofs have been emitted
@@ -165,18 +153,17 @@ async function decodeAndAddOrder(
             ],
             order as BytesLike
           );
-          // Attempt to add the conditional order to the registry
 
-          added = addOrder(
+          result = addOrder(
             event.transactionHash,
             owner,
             toConditionalOrderParams(decodedOrder[1]),
             { merkleRoot: root, path: decodedOrder[0] },
-            eventLog.address,
+            event.address,
             event.blockNumber,
             context
           );
-          if (added) {
+          if (result === RegistrationResult.Added) {
             metrics.merkleRootTotal.labels(network).inc();
           }
         }
@@ -187,21 +174,23 @@ async function decodeAndAddOrder(
       `Error handling ConditionalOrderCreated/MerkleRootSet event for tx: ${tx}` +
         err
     );
-    return { error: true, added };
+    return { error: true, result };
   }
 
-  return { error: false, added };
+  return { error: false, result };
 }
 
 /**
- * Attempt to add a conditional order to the registry
+ * Register a new rule or refresh the schedule of an edited Protector.
+ * A replay of the same registration must preserve both the rule and its schedule.
  *
  * @param tx transaction that created the conditional order
  * @param owner to add the conditional order to
  * @param params for the conditional order
  * @param proof for the conditional order (if it is part of a merkle root)
  * @param composableCow address of the contract that emitted the event
- * @param registry of all conditional orders
+ * @param blockNumber block containing the registration
+ * @param context network configuration and registry
  */
 function addOrder(
   tx: string,
@@ -211,7 +200,7 @@ function addOrder(
   composableCow: string,
   blockNumber: number,
   context: ChainContext
-): boolean {
+): RegistrationResult {
   const { chainId, registry, filterPolicy } = context;
   const log = getLogger({ name: "addOrder", chainId, blockNumber });
   const { handler, salt, staticInput } = params;
@@ -232,74 +221,56 @@ function addOrder(
     if (filterResult === policy.FilterAction.DROP) {
       // Drop the order
       log.info("Not adding the conditional order. Reason: AcceptPolicy: DROP");
-      return false;
+      return RegistrationResult.Skipped;
     }
   }
 
-  if (ownerOrders.has(owner)) {
-    const conditionalOrders = ownerOrders.get(owner);
-    log.info(`Adding conditional order to already existing owner ${owner}`, {
-      conditionalOrderId,
-      tx,
-      handler,
-      salt,
-      staticInput,
-    });
-    let exists = false;
-    // Iterate over the conditionalOrders to make sure that the params are not already in the registry
-    for (const conditionalOrder of conditionalOrders?.values() ?? []) {
-      // Check if the params are in the conditionalOrder
-      const areConditionalOrderParamsEqual =
-        !!conditionalOrder &&
-        getAreConditionalOrderParamsEqual(conditionalOrder.params, params);
+  const isAave = AaveRegistration.matchesHandler(context, handler);
+  if (
+    isAave &&
+    !AaveRegistration.isValid(context, owner, { params, proof, composableCow })
+  ) {
+    return RegistrationResult.Skipped;
+  }
 
-      if (areConditionalOrderParamsEqual) {
-        exists = true;
-        break;
-      }
-    }
-
-    // If the params are not in the conditionalOrder
-    if (!exists) {
-      // Add the order for existing owner
-      conditionalOrders?.add({
-        id: conditionalOrderId,
-        tx,
-        params: { handler, salt, staticInput },
-        proof,
-        orders: new Map(),
-        composableCow,
-      });
-      return true;
-    }
-  } else {
-    // Add the order for new owner
-    log.info(`Adding conditional order to new owner ${owner}:`, {
-      conditionalOrderId,
-      tx,
-      handler,
-      salt,
-      staticInput,
-    });
-    registry.ownerOrders.set(
-      owner,
-      new Set([
-        {
-          id: conditionalOrderId,
-          tx,
-          params,
-          proof,
-          orders: new Map(),
-          composableCow,
-        },
-      ])
-    );
-
+  let conditionalOrders = ownerOrders.get(owner);
+  if (!conditionalOrders) {
+    conditionalOrders = new Set();
+    ownerOrders.set(owner, conditionalOrders);
     metrics.activeOwnersTotal.labels(network).inc();
-    return true;
   }
 
-  return false;
+  for (const stored of conditionalOrders) {
+    if (!getAreConditionalOrderParamsEqual(stored.params, params)) continue;
+    if (!isAave) return RegistrationResult.Skipped;
+
+    // A different emitter or a Merkle leaf can have the same parameters.
+    if (!AaveRegistration.isValid(context, owner, stored)) continue;
+    if (stored.tx === tx) return RegistrationResult.Skipped;
+
+    AaveRegistration.refresh(stored, tx);
+    return RegistrationResult.Refreshed;
+  }
+
+  log.info(`Adding conditional order for ${owner}`, {
+    conditionalOrderId,
+    tx,
+    handler,
+    salt,
+    staticInput,
+  });
+  // An owner can register several standing rules. Each rule can generate many trades.
+  const rule: StoredRule = {
+    id: conditionalOrderId,
+    tx,
+    params,
+    proof,
+    // No orders have been submitted yet. Polling fills this map with UID → status.
+    orders: new Map(),
+    composableCow,
+  };
+  conditionalOrders.add(rule);
+  return RegistrationResult.Added;
 }
 
 /**

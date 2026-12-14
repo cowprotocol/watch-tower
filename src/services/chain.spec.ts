@@ -8,6 +8,7 @@ import {
   WARM_UP_RPC_TIMEOUT_MS,
   getEventPollingRange,
   isReorg,
+  pollContractForEvents,
   watchdogSyncState,
 } from "./chain";
 
@@ -164,4 +165,22 @@ it("checkpoints backfilled event blocks in numeric order within a page", async (
 
   // Warm-up saves each event block, then saves the end of the page.
   expect(checkpoints).toEqual([...eventBlocks, pageEnd]);
+});
+
+it("filters registration logs by the decoded owner regardless of address case", async () => {
+  const abi = ComposableCoW__factory.createInterface();
+  const owner = "0x1234567890abcdef1234567890abcdef12345678";
+  const logs = [owner, constants.AddressZero].map((address) =>
+    abi.encodeEventLog("ConditionalOrderCreated", [
+      address,
+      [constants.AddressZero, constants.HashZero, "0x"],
+    ])
+  );
+  const provider = new providers.StaticJsonRpcProvider();
+  jest.spyOn(provider, "getLogs").mockResolvedValue(logs as providers.Log[]);
+  const context = { provider, chainId: 1, addresses: [owner] };
+  const logger = { error: jest.fn() };
+
+  expect(await pollContractForEvents(1, 1, context, logger)).toEqual([logs[0]]);
+  expect(logger.error).not.toHaveBeenCalled();
 });
