@@ -221,7 +221,7 @@ export class Registry {
     storage: DBService,
     network: string
   ): Promise<string> {
-    const ownerOrders = await loadOwnerOrders(storage, network);
+    const { ownerOrders } = await readRegistrySnapshot(storage, network);
     return JSON.stringify(ownerOrders, replacer, 2);
   }
 
@@ -237,25 +237,22 @@ export class Registry {
     network: string,
     genesisBlockNumber: number
   ): Promise<Registry> {
-    const db = storage.getDB();
-    const ownerOrders = await loadOwnerOrders(storage, network).catch(() =>
-      createNewOrderMap()
+    const { ownerOrders, savedError, savedBlock } = await readRegistrySnapshot(
+      storage,
+      network,
+      { genesisBlockNumber }
     );
-
-    const lastNotifiedError = await db
-      .get(getNetworkStorageKey(LAST_NOTIFIED_ERROR_STORAGE_KEY, network))
-      .then((isoDate: string | number | Date) =>
-        isoDate ? new Date(isoDate) : null
-      )
-      .catch(() => null);
-
-    const lastProcessedBlock = await db
-      .get(getNetworkStorageKey(LAST_PROCESSED_BLOCK_STORAGE_KEY, network))
-      .then(
-        (block: string): RegistryBlock =>
-          block ? JSON.parse(block) : { number: genesisBlockNumber - 1 }
-      )
-      .catch(() => null);
+    const lastNotifiedError =
+      savedError === undefined ? null : new Date(savedError);
+    const lastProcessedBlock: RegistryBlock | null =
+      savedBlock === undefined ? null : JSON.parse(savedBlock);
+    if (lastNotifiedError && Number.isNaN(lastNotifiedError.valueOf()))
+      throw new Error(`Invalid last notified error for network ${network}`);
+    if (
+      savedBlock !== undefined &&
+      !Number.isSafeInteger(lastProcessedBlock?.number)
+    )
+      throw new Error(`Invalid saved block for network ${network}`);
 
     // Return registry (on its latest version)
     metrics.activeOwnersTotal.labels(network).set(ownerOrders.size);
@@ -384,38 +381,57 @@ function replacer(_key: any, value: any) {
   }
 }
 
-async function loadOwnerOrders(
+async function readRegistrySnapshot(
   storage: DBService,
-  network: string
-): Promise<OrdersPerOwner> {
-  const loadOwnerOrdersLogger = getLogger({ name: "loadOwnerOrders" });
-  // Get the owner orders
-  const db = storage.getDB();
-  const str = await db.get(
-    getNetworkStorageKey(CONDITIONAL_ORDER_REGISTRY_STORAGE_KEY, network)
-  );
-  // Get the persisted registry version
+  network: string,
+  startup?: { genesisBlockNumber: number }
+) {
+  const keys = [
+    CONDITIONAL_ORDER_REGISTRY_STORAGE_KEY,
+    CONDITIONAL_ORDER_REGISTRY_VERSION_KEY,
+    LAST_PROCESSED_BLOCK_STORAGE_KEY,
+  ];
+  if (startup) keys.push(LAST_NOTIFIED_ERROR_STORAGE_KEY);
 
-  const version = Number(
-    await db.get(
-      getNetworkStorageKey(CONDITIONAL_ORDER_REGISTRY_VERSION_KEY, network)
+  // Read orders and their checkpoint from the same database snapshot.
+  const [savedOrders, storedVersion, savedBlock, savedError] = await storage
+    .getDB()
+    .getMany(keys.map((key) => getNetworkStorageKey(key, network)));
+  if (
+    savedOrders === undefined &&
+    (savedBlock !== undefined || storedVersion !== undefined)
+  ) {
+    const start = startup
+      ? ` (configured start: ${startup.genesisBlockNumber})`
+      : "";
+    throw new Error(`Missing order registry for network ${network}${start}`);
+  }
+  if (savedOrders === "") throw new Error("Invalid order registry");
+  const version = Number(storedVersion ?? 1);
+  if (
+    !Number.isInteger(version) ||
+    version < 1 ||
+    version > CONDITIONAL_ORDER_REGISTRY_VERSION
+  ) {
+    throw new Error(`Invalid order registry version for network ${network}`);
+  }
+  const ordersPerOwner = parseConditionalOrders(savedOrders, version);
+  if (
+    !(ordersPerOwner instanceof Map) ||
+    Array.from(ordersPerOwner.values()).some(
+      (orders) => !(orders instanceof Set)
     )
-  );
+  )
+    throw new Error("Invalid order registry");
 
-  // Parse conditional orders registry (for the persisted version, converting it to the last version)
-  const ordersPerOwner = parseConditionalOrders(
-    !!str ? str : undefined,
-    version
-  );
-
-  loadOwnerOrdersLogger.info(
-    `Data size: ${str?.length}`,
+  getLogger({ name: "readRegistrySnapshot" }).info(
+    `Data size: ${savedOrders?.length}`,
     `Owners: ${ordersPerOwner.size}`,
     `Total orders: ${getOrdersCountFromOrdersPerOwner(ordersPerOwner)}`,
     `Network: ${network}`
   );
 
-  return ordersPerOwner;
+  return { ownerOrders: ordersPerOwner, savedBlock, savedError };
 }
 
 function parseConditionalOrders(
