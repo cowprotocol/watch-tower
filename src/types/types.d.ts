@@ -20,6 +20,10 @@ export interface Config {
     orderBookApi?: string;
     pageSize?: number;
     /**
+     * Maximum concurrent Aave-only owners. Defaults to one. Mixed owners run separately.
+     */
+    aavePollingConcurrency?: number;
+    /**
      * Handler address for explicitly selected Protectors. Omit to disable Aave polling.
      */
     aaveProtectionHandler?: string;

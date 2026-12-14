@@ -39,3 +39,13 @@ it("looks up verified deployments regardless of address case and rejects ambiguo
     "deployment"
   );
 });
+
+it("limits the number of owners per Aave polling group", () => {
+  const read = (aavePollingConcurrency?: number) =>
+    readAaveConfig({ ...config, owners: [owner], aavePollingConcurrency })
+      ?.concurrency;
+  expect(read()).toBe(1);
+  expect(read(4)).toBe(4);
+  expect(() => read(0)).toThrow("positive integer");
+  expect(() => read(1.5)).toThrow("positive integer");
+});

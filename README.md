@@ -23,6 +23,8 @@ To enable polling on a network, set `aaveProtectionHandler` and select each Prot
 
 For each Protector, set `aaveDeployments` at that address to its `version` (3 or 4) and `codeHash` (Keccak-256 of the deployed runtime bytecode). Watchtower checks the code before pricing. A dry run previews the order without submitting it.
 
+Set `aavePollingConcurrency` to a positive integer to poll several Aave-only owners together. The default is one. Ordinary and mixed owners run in order between groups.
+
 ### Docker
 
 The preferred method of deployment is using `docker`. The watch-tower is available as a docker image on [GitHub](https://github.com/cowprotocol/watch-tower/pkgs/container/watch-tower). The tags available are:
