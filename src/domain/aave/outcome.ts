@@ -16,6 +16,8 @@ export enum AaveInputIssue {
   TargetAlreadyMet = "The latest Aave collateral factor already meets the target. Refresh the position collateral configuration before selling.",
   InsufficientCollateral = "Aave collateral approval or supply cannot cover the target",
   UnreachableTarget = "Aave target health factor is unreachable even at the Aave oracle price",
+  QuoteTimeout = "Aave flash-loan quote budget elapsed",
+  InconsistentQuote = "CoW returned an inconsistent flash-loan quote",
 }
 
 /** A failed prerequisite for pricing. Only the caller chooses when to retry. */

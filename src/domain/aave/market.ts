@@ -7,11 +7,9 @@ import {
 } from "../../types";
 import { ceilDiv, min } from "./math";
 import { AaveInputError, AaveInputIssue } from "./outcome";
+import { AAVE_REQUEST_TIMEOUT_MS } from "./request";
 import { portfolioLimits } from "./portfolio";
 import { AaveVersion } from "./types";
-
-// Bound the time spent scanning V4 reserves for a single quote.
-const AAVE_REQUEST_TIMEOUT_MS = 15_000;
 
 // Aave V3 ReserveConfiguration bit masks.
 const ACTIVE = 1n << 56n;
