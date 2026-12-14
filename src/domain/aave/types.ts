@@ -54,6 +54,8 @@ export type AaveOrderAttempt =
 
 /** State that survives between polls of one standing protection rule. */
 export type AaveRuleState = {
+  /** Latest observed market. The signed attempt keeps its original market. */
+  currentMarket?: string;
   attempt?: AaveOrderAttempt;
   /** Consecutive expired orders only count while this pair still needs protection. */
   previousMiss?: string;
