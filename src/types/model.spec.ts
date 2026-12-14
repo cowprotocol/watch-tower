@@ -6,6 +6,7 @@ import { setGlobalAdapter } from "@cowprotocol/cow-sdk";
 import { ConditionalOrder as SdkOrder } from "@cowprotocol/sdk-composable";
 import { EthersV5Adapter } from "@cowprotocol/sdk-ethers-v5-adapter";
 import { constants, providers } from "ethers";
+import { OrderKind, SigningScheme } from "@cowprotocol/sdk-order-book";
 
 import {
   ConditionalOrder,
@@ -17,6 +18,11 @@ import {
 } from "./model";
 import { DBService } from "../services";
 import { initLogging } from "../utils";
+import {
+  AaveVersion,
+  AttemptState,
+  type PendingAttempt,
+} from "../domain/aave/types";
 
 initLogging({});
 
@@ -240,6 +246,139 @@ describe("Registry persistence", () => {
     await db.put("LAST_PROCESSED_BLOCK_1", "{}");
     await expect(Registry.load(storage, "1", 1)).rejects.toThrow(
       "Invalid saved block"
+    );
+  });
+  const owner = "0xowner";
+  const payloadKey = "AAVE_ORDER_PAYLOADS_1";
+  const validTo = NOW + 600;
+  const attempt: PendingAttempt = {
+    uid: orderUid(validTo),
+    validTo,
+    fromBlock: 42,
+    terms: {
+      position: {
+        version: AaveVersion.V3,
+        borrower: owner,
+        market: "0xmarket",
+      },
+      sellToken: "0x01",
+      buyToken: "0x02",
+      sellAmount: "100",
+      buyAmount: "50",
+      principal: "49",
+    },
+    state: AttemptState.Pending,
+    payload: {
+      sellToken: "0x01",
+      buyToken: "0x02",
+      sellAmount: "100",
+      buyAmount: "50",
+      feeAmount: "0",
+      validTo,
+      appData: "{}",
+      kind: OrderKind.BUY,
+      partiallyFillable: false,
+      signingScheme: SigningScheme.EIP1271,
+      signature: "0x1234",
+    },
+  };
+
+  async function storePendingOrder() {
+    const order: ConditionalOrder = {
+      id: "0x01",
+      tx: "0x02",
+      proof: null,
+      composableCow: "0x03",
+      params: { handler: "0x04", salt: "0x05", staticInput: "0x" },
+      orders: new Map(),
+      aave: { attempt },
+    };
+    const registry = await Registry.load(storage, "1", 1);
+    registry.ownerOrders.set(owner, new Set([order]));
+    registry.lastProcessedBlock = { number: 42, timestamp: NOW, hash: "0x42" };
+    await registry.write();
+    return { registry, order };
+  }
+
+  it("restores a pending order and its checkpoint without exposing its signed request", async () => {
+    const write = jest.spyOn(db, "batch");
+    const { registry, order } = await storePendingOrder();
+    expect(write).toHaveBeenCalledTimes(1);
+    write.mockRestore();
+
+    await db.close();
+    await db.open();
+    const read = jest.spyOn(storage.getDB(), "getMany");
+    const restored = await Registry.load(storage, "1", 1);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenCalledWith(
+      expect.arrayContaining([
+        "CONDITIONAL_ORDER_REGISTRY_1",
+        "LAST_PROCESSED_BLOCK_1",
+        payloadKey,
+      ])
+    );
+    read.mockRestore();
+    expect(restored.ownerOrders.get(owner)).toEqual(new Set([order]));
+    expect(restored.lastProcessedBlock).toEqual(registry.lastProcessedBlock);
+
+    const publicOrders = await Registry.dump(storage, "1");
+    expect(publicOrders).toContain(attempt.uid);
+    expect(publicOrders).not.toContain('"signature"');
+    expect(registry.stringifyOrders()).not.toContain(attempt.payload.signature);
+    expect(await db.get("CONDITIONAL_ORDER_REGISTRY_1")).not.toContain(
+      '"signature"'
+    );
+    expect(await db.get(payloadKey)).toContain(attempt.payload.signature);
+    expect(await db.get("CONDITIONAL_ORDER_REGISTRY_1")).toContain(
+      '"state":"pending"'
+    );
+  });
+
+  it.each([
+    [AttemptState.Accepted, "accepted"],
+    [AttemptState.LookupOnly, "lookup-only"],
+  ] as const)("restores %s without a retry payload", async (state, stored) => {
+    const { registry, order } = await storePendingOrder();
+    order.aave = { attempt: { ...attempt, state, payload: undefined } };
+    await registry.write();
+    expect(await db.getMany([payloadKey])).toEqual([undefined]);
+    expect(await db.get("CONDITIONAL_ORDER_REGISTRY_1")).toContain(
+      `"state":"${stored}"`
+    );
+    const restored = await Registry.load(storage, "1", 1);
+    expect(restored.ownerOrders.get(owner)).toEqual(new Set([order]));
+  });
+
+  it("rejects incomplete private retry data on startup", async () => {
+    const { registry } = await storePendingOrder();
+    await db.put(
+      payloadKey,
+      JSON.stringify({
+        [attempt.uid]: { ...attempt.payload, validTo: validTo + 1 },
+      })
+    );
+    await expect(Registry.load(storage, "1", 1)).rejects.toThrow(
+      "Invalid or missing signed payload"
+    );
+
+    await db.del(payloadKey);
+    await expect(Registry.load(storage, "1", 1)).rejects.toThrow(
+      "Invalid or missing signed payload"
+    );
+
+    await db.put(payloadKey, "{");
+    expect(await Registry.dump(storage, "1")).toContain(attempt.uid);
+    await expect(Registry.load(storage, "1", 1)).rejects.toThrow(SyntaxError);
+
+    registry.ownerOrders.clear();
+    await registry.write();
+    await db.put(
+      payloadKey,
+      JSON.stringify({ [attempt.uid]: attempt.payload })
+    );
+    await expect(Registry.load(storage, "1", 1)).rejects.toThrow(
+      "without a pending order"
     );
   });
 });
