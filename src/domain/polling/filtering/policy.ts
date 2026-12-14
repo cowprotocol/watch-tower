@@ -27,6 +27,13 @@ export interface FilterParams {
   conditionalOrderParams: ConditionalOrderParams;
 }
 
+/** Compare --only-owner addresses without case. An omitted list allows every owner. */
+export function selectedOwners(addresses?: string[]) {
+  const owners =
+    addresses && new Set(addresses.map((address) => address.toLowerCase()));
+  return (owner: string) => owners?.has(owner.toLowerCase()) ?? true;
+}
+
 export class FilterPolicy {
   protected config: PolicyConfig | undefined;
 
