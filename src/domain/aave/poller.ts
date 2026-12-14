@@ -196,6 +196,7 @@ async function quoteAndSubmit(
     payload,
     fromBlock: blockNumber,
     terms: {
+      ...(payload.partiallyFillable && { partial: true }),
       position: {
         borrower: limits.borrower,
         market: config.market,

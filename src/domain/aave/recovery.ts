@@ -6,7 +6,7 @@ import {
   AavePositionProtector__factory,
 } from "../../types";
 import { getLogger, metrics } from "../../utils";
-import { pollTrackedOrder, retry } from "./orderAttempt";
+import { pollTrackedOrder, recordOutcome, retry } from "./orderAttempt";
 import type { AaveQuoteInputs } from "./market";
 import { matchesSavedOrder, savedTermsFit, validSignature } from "./savedOrder";
 import { readSettlement } from "./settlement";
@@ -41,6 +41,30 @@ export async function recoverOrder(
     chainId: context.chainId,
     blockNumber,
   });
+
+  // A timed-out submission may already have traded. Check Settlement before retrying it.
+  const progress = previous.terms.partial
+    ? await readSettlement(poll, previous)
+    : undefined;
+  if (previous.terms.partial && !progress)
+    return retry("Checking the next page of Aave settlement history");
+  if (progress && (!progress.filled.isZero() || progress.invalidated)) {
+    if (progress.filled.gt(previous.terms.buyAmount))
+      return retry("Aave settlement exceeds the signed BUY");
+
+    // The same UID can trade again if the position returns to the trigger before expiry.
+    if (
+      !progress.invalidated &&
+      progress.filled.lt(previous.terms.buyAmount) &&
+      blockTimestamp < previous.validTo
+    ) {
+      recordOutcome(state, previous, AttemptState.Accepted);
+      return retry(`Tracking partially filled Aave order ${previous.uid}`);
+    }
+    delete state.attempt;
+    delete state.previousMiss;
+    return retry(`Aave order ${previous.uid} closed. Check the config again.`);
+  }
 
   // A missing Orderbook entry permits a resend only after rechecking the
   // original payload and the current registration at this block.
@@ -77,7 +101,7 @@ export async function recoverOrder(
     blockTimestamp <= tracked.validTo
   )
     return result;
-  const evidence = await readSettlement(poll, tracked);
+  const evidence = progress ?? (await readSettlement(poll, tracked));
   if (!evidence)
     return retry("Checking the next page of Aave settlement history");
 
@@ -91,7 +115,7 @@ export async function recoverOrder(
     return retry(
       `Aave order ${tracked.uid} ${
         filled ? "filled" : "invalidated"
-      }. Check the standing rule again.`
+      }. Check the config again.`
     );
   }
 
@@ -132,5 +156,5 @@ export async function recoverOrder(
     delete state.previousMiss;
   }
   delete state.attempt;
-  return retry("Previous Aave order expired. Check the standing rule again.");
+  return retry("Previous Aave order expired. Check the config again.");
 }

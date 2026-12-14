@@ -122,7 +122,7 @@ beforeAll(() => {
   );
 });
 
-it("buys the principal and premium in one fill by the borrower's earlier expiry", async () => {
+it("buys the principal and premium by the borrower's earlier expiry", async () => {
   const api = buyBook();
   const validTo = expiry - 1;
   const result = await quote(api, snapshot({ config: { expiry: validTo } }));
@@ -152,7 +152,7 @@ it("buys the principal and premium in one fill by the borrower's earlier expiry"
     sellAmount: wei("0.029").toString(),
     buyAmount: repayment.toString(),
     feeAmount: "0",
-    partiallyFillable: false,
+    partiallyFillable: true,
     appData: id(result.appData),
     validTo,
   });
@@ -231,7 +231,7 @@ it.each(["unavailable", "outside tolerance", "exaggerated SELL"] as const)(
     expect(result.quoteId).toBeUndefined();
     expect(result.order).toMatchObject({
       kind: OrderKind.BUY,
-      partiallyFillable: false,
+      partiallyFillable: true,
       feeAmount: "0",
     });
     // Round up the collateral for this BUY and add the entire fixed fee exactly once.

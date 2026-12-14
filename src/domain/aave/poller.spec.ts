@@ -51,7 +51,7 @@ afterEach(async () => {
   await rm(directory, { recursive: true, force: true });
 });
 
-async function fixture(dryRun = false) {
+async function fixture(dryRun = false, partiallyFillable = true) {
   const clock = jest.spyOn(Date, "now").mockReturnValue(now * 1000);
   const provider = new ethers.providers.StaticJsonRpcProvider(
     undefined,
@@ -60,7 +60,7 @@ async function fixture(dryRun = false) {
   setGlobalAdapter(new EthersV5Adapter({ provider }));
   const storage = { getDB: () => db } as unknown as DBService;
   const state = {
-    triggered: true,
+    healthFactor: parseEther("1"),
     market: pool,
     filled: 0n,
     allowance: parseEther("0.25"),
@@ -68,7 +68,7 @@ async function fixture(dryRun = false) {
   const input = () =>
     encodeQuoteInputs(
       sampleQuoteInputs({
-        needsProtection: state.triggered,
+        needsProtection: state.healthFactor.lte(parseEther("1.10")),
         config: {
           market: state.market,
           collateralToken: sellToken,
@@ -76,7 +76,7 @@ async function fixture(dryRun = false) {
         },
         position: {
           debt: 150_000_000,
-          healthFactor: parseEther("1"),
+          healthFactor: state.healthFactor,
           collateralBalance: parseEther("0.178571428571428572"),
           allowance: state.allowance,
         },
@@ -144,7 +144,7 @@ async function fixture(dryRun = false) {
           receiver: owner,
           feeAmount: 0,
           kind: id(OrderKind.BUY),
-          partiallyFillable: false,
+          partiallyFillable,
           sellTokenBalance: id("erc20"),
           buyTokenBalance: id("erc20"),
         },
@@ -239,12 +239,15 @@ async function fixture(dryRun = false) {
   };
 }
 
-it("recovers an uncertain submission after restart and sends only its original UID and payload", async () => {
-  const f = await fixture();
+it.each([false, true])("resends the same UID (partial %s)", async (partial) => {
+  const f = await fixture(false, partial);
   f.sendOrder.mockRejectedValueOnce(Error("connection closed"));
   await f.poll();
   const original = f.rule().aave?.attempt;
   expect(original?.state).toBe(AttemptState.Pending);
+  expect(original?.payload?.partiallyFillable).toBe(partial);
+  expect(original?.terms.partial !== undefined).toBe(partial);
+  expect(ethers.utils.hexDataLength(f.sign.mock.calls[0][2])).toBe(6 * 32);
 
   await f.restart();
   f.getOrder.mockRejectedValue(
@@ -287,6 +290,48 @@ it("recovers an uncertain submission after restart and sends only its original U
     state: AttemptState.Accepted,
   });
   expect(f.sign).toHaveBeenCalledTimes(1);
+});
+
+it("keeps the same partial BUY through a restart and a return to the trigger", async () => {
+  const f = await fixture();
+  await f.poll();
+  const parent = f.rule().aave?.attempt;
+  expect(parent?.terms.partial).toBe(true);
+
+  f.state.healthFactor = parseEther("1.15");
+  f.state.filled = 6000n;
+  await f.poll(1);
+  await f.restart();
+  expect(f.rule().aave?.attempt).toMatchObject({
+    uid: parent?.uid,
+    state: AttemptState.Accepted,
+  });
+
+  await f.register(protector, handler, "updated config");
+  f.state.healthFactor = parseEther("1.10");
+  await f.poll(2);
+  expect(f.rule().aave?.attempt?.uid).toBe(parent?.uid);
+
+  f.state.filled = BigInt(f.sendOrder.mock.calls[0][0].buyAmount);
+  await f.poll(3);
+  expect(f.rule().aave?.attempt).toBeUndefined();
+  expect(f.sendOrder).toHaveBeenCalledTimes(1);
+});
+
+it("recovers a BUY filled in one trade without submitting a second order", async () => {
+  const f = await fixture();
+  await f.poll();
+  const [payload] = f.sendOrder.mock.calls[0];
+  expect(payload.partiallyFillable).toBe(true);
+
+  await f.restart();
+  Object.assign(f.state, {
+    healthFactor: parseEther("1.20"),
+    filled: BigInt(payload.buyAmount),
+  });
+  await f.poll(1);
+  expect(f.rule().aave?.attempt).toBeUndefined();
+  expect(f.sendOrder).toHaveBeenCalledTimes(1);
 });
 
 it("retries a mismatched preview on the next block without submitting it", async () => {
@@ -335,10 +380,10 @@ it("allows only one live order for a borrower and market across two protectors a
 
   expect(f.sendOrder).toHaveBeenCalledTimes(1);
   expect(
-    [f.rule(), f.rule(other)].filter((rule) => rule.aave?.attempt)
+    [f.rule(), f.rule(other)].filter((entry) => entry.aave?.attempt)
   ).toHaveLength(1);
   expect(
-    [f.rule(), f.rule(other)].map((rule) => rule.pollResult?.result)
+    [f.rule(), f.rule(other)].map((entry) => entry.pollResult?.result)
   ).toContainEqual(
     expect.objectContaining({ reason: expect.stringMatching(/borrower/i) })
   );
@@ -371,7 +416,7 @@ it("routes an ordinary order through its own poller while exposing an Aave failu
       result: PollResultCode.TRY_NEXT_BLOCK,
       reason: "ordinary order",
     });
-  f.state.triggered = false;
+  f.state.healthFactor = parseEther("1.15");
   await f.poll();
   expect(generic).toHaveBeenCalledTimes(1);
   expect(generic.mock.calls[0][2].handler.toLowerCase()).toBe(otherHandler);

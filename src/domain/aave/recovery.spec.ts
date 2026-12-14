@@ -71,6 +71,17 @@ it("keeps a live UID when the fill counter disagrees with the signed BUY", async
   expect(f.readInputs).not.toHaveBeenCalled();
 });
 
+it("releases a partially filled BUY at expiry without counting a miss", async () => {
+  const f = fixture();
+  f.attempt.terms.partial = true;
+  f.call.mockResolvedValue(abi.encodeFunctionResult("filledAmount", [40]));
+  await f.poll(100, validTo - 1);
+  expect(f.rule.aave?.attempt?.uid).toBe(uid);
+  await f.poll(101, validTo);
+  expect(f.rule.aave?.attempt).toBeUndefined();
+  expect(f.rule.aave?.previousMiss).toBeUndefined();
+});
+
 it.each(["Trade", "OrderInvalidated"])(
   "recovers a prior %s after expiry even when the fill slot was overwritten",
   async (name) => {

@@ -263,7 +263,7 @@ async function fetchProtectionQuote(
       buyAmount: buyAmount.toString(),
       feeAmount: "0",
       kind: OrderKind.BUY,
-      partiallyFillable: false,
+      partiallyFillable: true,
       sellTokenBalance: OrderBalance.ERC20,
       buyTokenBalance: OrderBalance.ERC20,
     } satisfies Order,

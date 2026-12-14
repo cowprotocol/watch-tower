@@ -18,7 +18,7 @@ const order = {
   validTo: 150,
   appData: id(appData),
   kind: OrderKind.BUY,
-  partiallyFillable: false,
+  partiallyFillable: true,
   sellTokenBalance: OrderBalance.ERC20,
   buyTokenBalance: OrderBalance.ERC20,
 } as const;
@@ -75,7 +75,7 @@ it.each([OrderBalance.ERC20, OrderBalance.INTERNAL])(
           from: owner,
           signature: "0x12",
           kind: OrderKind.BUY,
-          partiallyFillable: false,
+          partiallyFillable: true,
           appData,
           appDataHash: id(appData),
           quoteId: undefined,

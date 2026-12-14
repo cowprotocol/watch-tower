@@ -71,6 +71,11 @@ function restoreAttempt(
   }
 
   const { uid, state } = attempt;
+  // Earlier snapshots kept fill totals and a signed payload for accepted partial orders.
+  if (attempt.terms.partial) {
+    attempt.terms.partial = true;
+    if (state !== AttemptState.Pending) payloads.delete(uid);
+  }
   if (state === AttemptState.Accepted || state === AttemptState.LookupOnly)
     return { ...attempt, state };
   if (state !== AttemptState.Pending)

@@ -93,7 +93,7 @@ function canPost(validTo: number, blockTimestamp: number, deadline: number) {
  * Drop the signed payload once a resend is unsafe. Count the first acceptance only, even
  * when later polls confirm it again.
  */
-function recordOutcome(
+export function recordOutcome(
   aave: AaveRuleState,
   attempt: AaveOrderAttempt,
   state: AttemptState.Accepted | AttemptState.LookupOnly,

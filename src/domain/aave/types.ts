@@ -30,6 +30,8 @@ type AttemptMetadata = {
           debtReserveId: string;
         }
     );
+    /** Older full-fill orders omit this flag. */
+    partial?: boolean;
     sellToken: string;
     buyToken: string;
     principal: string;

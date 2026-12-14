@@ -23,6 +23,8 @@ To enable polling on a network, set `aaveProtectionHandler` and select each Prot
 
 For each Protector, set `aaveDeployments` at that address to its `version` (3 or 4) and `codeHash` (Keccak-256 of the deployed runtime bytecode). Watchtower checks the code before pricing. A dry run previews the order without submitting it.
 
+The handler decides whether the BUY can fill in parts. After a restart, Watchtower checks the same UID on Settlement. If a partial fill lifts the health factor above the trigger, the rest can wait until the position qualifies again or the order expires. Older handlers can still require a full fill.
+
 ### Docker
 
 The preferred method of deployment is using `docker`. The watch-tower is available as a docker image on [GitHub](https://github.com/cowprotocol/watch-tower/pkgs/container/watch-tower). The tags available are:

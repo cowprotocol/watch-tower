@@ -37,9 +37,7 @@ export async function prepareAaveOrder(
   blockNumber: number,
   deadline: number
 ) {
-  const { order } = quote;
-
-  const offchainInput = encodeProtectionQuote(order);
+  const offchainInput = encodeProtectionQuote(quote.order);
   const { order: returnedOrder, signature } = await aaveRpc(
     deadline,
     "Aave signature preview",
@@ -52,6 +50,12 @@ export async function prepareAaveOrder(
         { blockTag: blockNumber }
       )
   );
+
+  // Older handlers can still require a full fill.
+  const order = {
+    ...quote.order,
+    partiallyFillable: returnedOrder.partiallyFillable,
+  };
 
   // The contract encodes kind and both balance modes as hashes.
   const expected = {
