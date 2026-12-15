@@ -52,6 +52,8 @@ export type AaveOrderAttempt =
     });
 
 export type AaveRuleState = {
+  /** The rule can change markets. The signed order keeps the original one. */
+  currentMarket?: string;
   attempt?: AaveOrderAttempt;
   /** Keep the last missed order ID so we can spot two misses in a row while protection is still needed. */
   previousMiss?: string;

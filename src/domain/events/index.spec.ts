@@ -106,7 +106,7 @@ async function checkRuleEdit(
     state === AttemptState.Pending
       ? pending
       : { ...pending, state, payload: undefined };
-  standing.aave = { attempt };
+  standing.aave = { attempt, currentMarket: emitter };
   standing.pollResult = {
     lastExecutionTimestamp: 10,
     blockNumber: 12,

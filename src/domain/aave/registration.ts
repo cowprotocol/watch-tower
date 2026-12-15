@@ -45,5 +45,6 @@ export class AaveRegistration {
   static refresh(stored: ConditionalOrder, tx: string) {
     stored.tx = tx;
     delete stored.pollResult;
+    if (stored.aave) delete stored.aave.currentMarket;
   }
 }

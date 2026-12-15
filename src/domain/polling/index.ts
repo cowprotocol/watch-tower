@@ -36,6 +36,8 @@ import {
   TimeoutError,
   withTimeout,
 } from "../../utils";
+import { pollAaveProtection } from "../aave/poller";
+import { AaveRegistration } from "../aave/registration";
 import { badOrder, policy } from "./filtering";
 import { pollConditionalOrder } from "./poll";
 
@@ -154,6 +156,11 @@ const API_ERRORS_DROP: DropApiErrorsArray = [
 // ApiErrors.AppDataHashMismatch - we never submit full appData
 
 const CHUNK_SIZE = 50; // How many orders to process before saving
+// Keep dry-run schedules in memory so they cannot delay live polls after a restart.
+const aaveDryRunHints = new WeakMap<
+  ConditionalOrder,
+  { tx: string; result: PollResult }
+>();
 
 /** `lastApiError` value used to scope a run of consecutive request timeouts */
 const TIMEOUT_ERROR_KEY = "Timeout";
@@ -224,7 +231,7 @@ export async function checkForAndPlaceOrder(
       ownerNumber: ownerCounter,
     });
 
-    let ordersPendingDelete = [];
+    const ordersPendingDelete = new Map<ConditionalOrder, string>();
 
     log.debug(
       `Process owner ${ownerCounter}/${numOwners}. Owner=${owner}. Orders=${conditionalOrders.size}`
@@ -245,7 +252,7 @@ export async function checkForAndPlaceOrder(
         // Delete orders pending delete, if any
         deleteOrders(ordersPendingDelete, conditionalOrders, log, chainId);
         // Reset tracker
-        ordersPendingDelete = [];
+        ordersPendingDelete.clear();
 
         log.debug(`Processed ${updatedCount}, saving registry`);
 
@@ -262,7 +269,18 @@ export async function checkForAndPlaceOrder(
 
       const logOrderDetails = `Processing order ${orderCounter}/${numOrders} with ID ${conditionalOrder.id} from TX ${conditionalOrder.tx} with params:`;
 
-      const { result: lastHint } = conditionalOrder.pollResult || {};
+      const aaveDryRun =
+        context.dryRun &&
+        AaveRegistration.matchesHandler(
+          context,
+          conditionalOrder.params.handler
+        );
+      let lastHint = conditionalOrder.pollResult?.result;
+      if (aaveDryRun) {
+        const hint = aaveDryRunHints.get(conditionalOrder);
+        lastHint = hint?.tx === conditionalOrder.tx ? hint.result : undefined;
+        if (lastHint?.result === PollResultCode.DONT_TRY_AGAIN) continue;
+      }
 
       // Apply filtering policy
       if (filterPolicy) {
@@ -276,7 +294,7 @@ export async function checkForAndPlaceOrder(
         switch (filterResult) {
           case policy.FilterAction.DROP:
             log.info("Dropping conditional order. Reason: AcceptPolicy: DROP");
-            ordersPendingDelete.push(conditionalOrder);
+            ordersPendingDelete.set(conditionalOrder, conditionalOrder.tx);
             continue;
           case policy.FilterAction.SKIP:
             log.debug("Skipping conditional order. Reason: AcceptPolicy: SKIP");
@@ -317,6 +335,7 @@ export async function checkForAndPlaceOrder(
       // Proceed with the normal check
       log.info(`${logOrderDetails}`, conditionalOrder.params);
 
+      const registrationTx = conditionalOrder.tx;
       const pollResult = await processConditionalOrder(
         owner,
         conditionalOrder,
@@ -327,17 +346,24 @@ export async function checkForAndPlaceOrder(
         orderCounter
       );
 
-      // Don't try again the same order, in case that's the poll result
-      if (pollResult.result === PollResultCode.DONT_TRY_AGAIN) {
-        ordersPendingDelete.push(conditionalOrder);
-      }
+      // Discard the result if the rule changed while we waited.
+      if (registrationTx !== conditionalOrder.tx) continue;
 
-      // Save the latest poll result
-      conditionalOrder.pollResult = {
-        lastExecutionTimestamp: blockTimestamp,
-        blockNumber: blockNumber,
-        result: pollResult,
-      };
+      if (aaveDryRun) {
+        aaveDryRunHints.set(conditionalOrder, {
+          tx: conditionalOrder.tx,
+          result: pollResult,
+        });
+      } else {
+        if (pollResult.result === PollResultCode.DONT_TRY_AGAIN) {
+          ordersPendingDelete.set(conditionalOrder, conditionalOrder.tx);
+        }
+        conditionalOrder.pollResult = {
+          lastExecutionTimestamp: blockTimestamp,
+          blockNumber,
+          result: pollResult,
+        };
+      }
       // Order needs saving!
       updatedCount++;
 
@@ -394,19 +420,16 @@ export async function checkForAndPlaceOrder(
 }
 
 function deleteOrders(
-  ordersPendingDelete: ConditionalOrder[],
+  ordersPendingDelete: Map<ConditionalOrder, string>,
   conditionalOrders: Set<ConditionalOrder>,
   log: LoggerWithMethods,
   chainId: SupportedChainId
 ) {
-  ordersPendingDelete.length &&
-    log.debug(
-      `Delete ${ordersPendingDelete.length} orders: ${ordersPendingDelete.join(
-        ", "
-      )}`
-    );
+  if (ordersPendingDelete.size)
+    log.debug(`Delete ${ordersPendingDelete.size} orders`);
 
-  for (const conditionalOrder of ordersPendingDelete) {
+  for (const [conditionalOrder, tx] of ordersPendingDelete) {
+    if (conditionalOrder.tx !== tx) continue;
     const deleted = conditionalOrders.delete(conditionalOrder);
     const action = deleted ? "Stop Watching" : "Failed to stop watching";
 
@@ -444,6 +467,18 @@ async function processConditionalOrder(
   ];
   try {
     metrics.pollingRunsTotal.labels(...metricLabels).inc();
+
+    if (AaveRegistration.matchesHandler(context, handler)) {
+      return pollAaveProtection({
+        context,
+        owner,
+        rule: conditionalOrder,
+        blockNumber,
+        blockTimestamp,
+        computeUid: (order) => getOrderUid(chainId, order, owner),
+        metricLabels,
+      });
+    }
 
     const proof = conditionalOrder.proof
       ? conditionalOrder.proof.path.map((c) => c.toString())
