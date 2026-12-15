@@ -1,0 +1,89 @@
+import type { OrderCreation } from "@cowprotocol/sdk-order-book";
+import type { OrdersPerOwner } from "../../types/model";
+import {
+  AttemptState,
+  type AaveOrderAttempt,
+  type AaveRuleState,
+} from "./types";
+
+export const AAVE_ORDER_PAYLOADS = "AAVE_ORDER_PAYLOADS";
+export type SavedPayloads = Record<string, OrderCreation>;
+
+/** Keep signed requests out of the public dump. Anyone with one can submit the order. */
+export function encodeAaveState(
+  state: AaveRuleState,
+  payloads?: SavedPayloads
+) {
+  const { attempt } = state;
+  if (!attempt) return state;
+
+  const { uid, validTo, fromBlock, terms } = attempt;
+  if (!payloads) return { ...state, attempt: { uid, validTo } };
+
+  // The Orderbook may have accepted the order even if we lost its reply.
+  if (attempt.state === AttemptState.Pending) payloads[uid] = attempt.payload;
+  return {
+    ...state,
+    attempt: { uid, validTo, state: attempt.state, fromBlock, terms },
+  };
+}
+
+/** Match each pending order to its signed request by ID. */
+export function restoreAaveAttempts(orders: OrdersPerOwner, stored?: string) {
+  const saved: SavedPayloads = JSON.parse(stored ?? "{}");
+  if (!saved || typeof saved !== "object" || Array.isArray(saved))
+    throw new Error("Invalid saved Aave payloads");
+
+  const payloads = new Map(Object.entries(saved));
+  for (const ownerOrders of orders.values()) {
+    for (const { aave } of ownerOrders) {
+      if (aave?.attempt !== undefined) {
+        aave.attempt = restoreAttempt(aave.attempt, payloads);
+      }
+    }
+  }
+
+  if (payloads.size)
+    throw new Error("Saved Aave payload without a pending order");
+}
+
+/** Stop on incomplete records so we never replace an order that may still fill. */
+function restoreAttempt(
+  attempt: Omit<AaveOrderAttempt, "payload">,
+  payloads: Map<string, OrderCreation>
+): AaveOrderAttempt {
+  // Reject the record if the signed request appears in the public order details.
+  if (
+    !attempt ||
+    typeof attempt.uid !== "string" ||
+    !Number.isSafeInteger(attempt.validTo) ||
+    !Number.isSafeInteger(attempt.fromBlock) ||
+    attempt.fromBlock < 0 ||
+    !attempt.terms?.position ||
+    "payload" in attempt
+  ) {
+    throw new Error("Invalid saved Aave order");
+  }
+
+  const { uid, state } = attempt;
+  // Replace old fill totals with a flag. Keep the signed request only for pending orders.
+  if (attempt.terms.partial) {
+    attempt.terms.partial = true;
+    if (state !== AttemptState.Pending) payloads.delete(uid);
+  }
+  if (state === AttemptState.Accepted || state === AttemptState.LookupOnly)
+    return { ...attempt, state };
+  if (state !== AttemptState.Pending)
+    throw new Error("Unknown saved Aave order state");
+
+  const payload = payloads.get(uid);
+  if (
+    !payload ||
+    payload.validTo !== attempt.validTo ||
+    typeof payload.signature !== "string"
+  )
+    throw new Error(`Invalid or missing signed payload for Aave order ${uid}`);
+
+  payloads.delete(uid);
+  return { ...attempt, state, payload };
+}

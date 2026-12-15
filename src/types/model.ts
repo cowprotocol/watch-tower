@@ -1,4 +1,3 @@
-import type { AaveRuleState } from "../domain/aave/types";
 import Slack = require("node-slack");
 
 import { BytesLike } from "ethers";
@@ -8,6 +7,13 @@ import {
   ConditionalOrder as ConditionalOrderSdk,
   PollResult,
 } from "@cowprotocol/sdk-composable";
+import {
+  AAVE_ORDER_PAYLOADS,
+  encodeAaveState,
+  restoreAaveAttempts,
+  type SavedPayloads,
+} from "../domain/aave/persistence";
+import type { AaveRuleState } from "../domain/aave/types";
 import { DBService } from "../services";
 import { getLogger } from "../utils/logging";
 import * as metrics from "../utils/metrics";
@@ -224,7 +230,7 @@ export class Registry {
     storage: DBService,
     network: string
   ): Promise<string> {
-    const ownerOrders = await loadOwnerOrders(storage, network);
+    const { ownerOrders } = await readRegistrySnapshot(storage, network);
     return JSON.stringify(ownerOrders, replacer, 2);
   }
 
@@ -240,32 +246,21 @@ export class Registry {
     network: string,
     genesisBlockNumber: number
   ): Promise<Registry> {
-    const db = storage.getDB();
-    const ownerOrders = await loadOwnerOrders(storage, network).catch(() =>
-      createNewOrderMap()
-    );
+    const { ownerOrders, savedError, savedBlock, numOrders } =
+      await readRegistrySnapshot(storage, network, { genesisBlockNumber });
+    const lastNotifiedError =
+      savedError === undefined ? null : new Date(savedError);
+    const lastProcessedBlock: RegistryBlock | null =
+      savedBlock === undefined ? null : JSON.parse(savedBlock);
+    if (lastNotifiedError && Number.isNaN(lastNotifiedError.valueOf()))
+      throw new Error(`Invalid last notified error for network ${network}`);
+    if (
+      savedBlock !== undefined &&
+      !Number.isSafeInteger(lastProcessedBlock?.number)
+    )
+      throw new Error(`Invalid saved block for network ${network}`);
 
-    const lastNotifiedError = await db
-      .get(getNetworkStorageKey(LAST_NOTIFIED_ERROR_STORAGE_KEY, network))
-      .then((isoDate: string | number | Date) =>
-        isoDate ? new Date(isoDate) : null
-      )
-      .catch(() => null);
-
-    const lastProcessedBlock = await db
-      .get(getNetworkStorageKey(LAST_PROCESSED_BLOCK_STORAGE_KEY, network))
-      .then(
-        (block: string): RegistryBlock =>
-          block ? JSON.parse(block) : { number: genesisBlockNumber - 1 }
-      )
-      .catch(() => null);
-
-    // Return registry (on its latest version)
     metrics.activeOwnersTotal.labels(network).set(ownerOrders.size);
-    const numOrders = Array.from(ownerOrders.values()).reduce(
-      (acc, o) => acc + o.size,
-      0
-    );
     metrics.activeOrdersTotal.labels(network).set(numOrders);
 
     return new Registry(
@@ -302,50 +297,34 @@ export class Registry {
     return pruned;
   }
 
+  /** Save the orders, signed requests and last block together so they agree after a restart. */
   public async write(): Promise<void> {
-    const batch = this.storage
-      .getDB()
-      .batch()
-      .put(
-        getNetworkStorageKey(
-          CONDITIONAL_ORDER_REGISTRY_VERSION_KEY,
-          this.network
-        ),
-        this.version.toString()
-      )
-      .put(
-        getNetworkStorageKey(
-          CONDITIONAL_ORDER_REGISTRY_STORAGE_KEY,
-          this.network
-        ),
-        this.stringifyOrders()
-      );
-
-    // Write or delete last notified error
-    if (this.lastNotifiedError !== null) {
-      batch.put(
-        getNetworkStorageKey(LAST_NOTIFIED_ERROR_STORAGE_KEY, this.network),
-        this.lastNotifiedError.toISOString()
-      );
-    } else {
-      batch.del(
-        getNetworkStorageKey(LAST_NOTIFIED_ERROR_STORAGE_KEY, this.network)
-      );
-    }
-
-    // Write or delete last processed block
-    if (this.lastProcessedBlock !== null) {
-      batch.put(
-        getNetworkStorageKey(LAST_PROCESSED_BLOCK_STORAGE_KEY, this.network),
-        JSON.stringify(this.lastProcessedBlock)
-      );
-    } else {
-      batch.del(
-        getNetworkStorageKey(LAST_PROCESSED_BLOCK_STORAGE_KEY, this.network)
-      );
-    }
-
-    // Write all atomically
+    const payloads: SavedPayloads = Object.create(null);
+    const batch = this.storage.getDB().batch();
+    const save = (key: string, value?: string) => {
+      const storageKey = getNetworkStorageKey(key, this.network);
+      if (value === undefined) batch.del(storageKey);
+      else batch.put(storageKey, value);
+    };
+    const orders = JSON.stringify(this.ownerOrders, (key, value) =>
+      replacer(key, value, payloads)
+    );
+    save(CONDITIONAL_ORDER_REGISTRY_VERSION_KEY, this.version.toString());
+    save(CONDITIONAL_ORDER_REGISTRY_STORAGE_KEY, orders);
+    save(
+      AAVE_ORDER_PAYLOADS,
+      Object.keys(payloads).length ? JSON.stringify(payloads) : undefined
+    );
+    save(
+      LAST_NOTIFIED_ERROR_STORAGE_KEY,
+      this.lastNotifiedError?.toISOString()
+    );
+    save(
+      LAST_PROCESSED_BLOCK_STORAGE_KEY,
+      this.lastProcessedBlock
+        ? JSON.stringify(this.lastProcessedBlock)
+        : undefined
+    );
     await batch.write();
 
     this.logger.debug(
@@ -355,6 +334,7 @@ export class Registry {
     );
   }
 
+  /** Leave signatures out of the public JSON. */
   public stringifyOrders(): string {
     return JSON.stringify(this.ownerOrders, replacer);
   }
@@ -371,7 +351,10 @@ function reviver(_key: any, value: any) {
   return value;
 }
 
-function replacer(_key: any, value: any) {
+function replacer(key: string, value: unknown, payloads?: SavedPayloads) {
+  if (key === "aave" && value)
+    return encodeAaveState(value as AaveRuleState, payloads);
+
   if (value instanceof Map) {
     return {
       dataType: "Map",
@@ -387,38 +370,62 @@ function replacer(_key: any, value: any) {
   }
 }
 
-async function loadOwnerOrders(
+/** Without the saved orders, restarting at the next block skips earlier registrations. */
+async function readRegistrySnapshot(
   storage: DBService,
-  network: string
-): Promise<OrdersPerOwner> {
-  const loadOwnerOrdersLogger = getLogger({ name: "loadOwnerOrders" });
-  // Get the owner orders
-  const db = storage.getDB();
-  const str = await db.get(
-    getNetworkStorageKey(CONDITIONAL_ORDER_REGISTRY_STORAGE_KEY, network)
-  );
-  // Get the persisted registry version
+  network: string,
+  startup?: { genesisBlockNumber: number }
+) {
+  const keys = [
+    CONDITIONAL_ORDER_REGISTRY_STORAGE_KEY,
+    CONDITIONAL_ORDER_REGISTRY_VERSION_KEY,
+    LAST_PROCESSED_BLOCK_STORAGE_KEY,
+  ];
+  if (startup) keys.push(LAST_NOTIFIED_ERROR_STORAGE_KEY, AAVE_ORDER_PAYLOADS);
 
-  const version = Number(
-    await db.get(
-      getNetworkStorageKey(CONDITIONAL_ORDER_REGISTRY_VERSION_KEY, network)
-    )
-  );
+  const [savedOrders, storedVersion, savedBlock, savedError, payloads] =
+    await storage
+      .getDB()
+      .getMany(keys.map((key) => getNetworkStorageKey(key, network)));
+  if (
+    savedOrders === undefined &&
+    (savedBlock !== undefined ||
+      storedVersion !== undefined ||
+      payloads !== undefined)
+  ) {
+    const start = startup
+      ? ` (configured start: ${startup.genesisBlockNumber})`
+      : "";
+    throw new Error(`Missing order registry for network ${network}${start}`);
+  }
+  if (savedOrders === "") throw new Error("Invalid order registry");
+  const version = Number(storedVersion ?? 1);
+  if (
+    !Number.isInteger(version) ||
+    version < 1 ||
+    version > CONDITIONAL_ORDER_REGISTRY_VERSION
+  ) {
+    throw new Error(`Invalid order registry version for network ${network}`);
+  }
+  const ownerOrders = parseConditionalOrders(savedOrders, version);
+  if (
+    !(ownerOrders instanceof Map) ||
+    Array.from(ownerOrders.values()).some((orders) => !(orders instanceof Set))
+  )
+    throw new Error("Invalid order registry");
 
-  // Parse conditional orders registry (for the persisted version, converting it to the last version)
-  const ordersPerOwner = parseConditionalOrders(
-    !!str ? str : undefined,
-    version
-  );
+  // Only startup needs to restore signed requests.
+  if (startup) restoreAaveAttempts(ownerOrders, payloads);
 
-  loadOwnerOrdersLogger.info(
-    `Data size: ${str?.length}`,
-    `Owners: ${ordersPerOwner.size}`,
-    `Total orders: ${getOrdersCountFromOrdersPerOwner(ordersPerOwner)}`,
+  const numOrders = getOrdersCountFromOrdersPerOwner(ownerOrders);
+  getLogger({ name: "readRegistrySnapshot" }).info(
+    `Data size: ${savedOrders?.length}`,
+    `Owners: ${ownerOrders.size}`,
+    `Total orders: ${numOrders}`,
     `Network: ${network}`
   );
 
-  return ordersPerOwner;
+  return { ownerOrders, savedBlock, savedError, numOrders };
 }
 
 function parseConditionalOrders(
