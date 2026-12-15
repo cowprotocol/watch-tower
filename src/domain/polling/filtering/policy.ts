@@ -27,16 +27,18 @@ export interface FilterParams {
   conditionalOrderParams: ConditionalOrderParams;
 }
 
-/** Ignore case for `--only-owner`. Without it, this filter lets every owner through. */
+/** Returns a function that matches owner addresses regardless of case. Without `--only-owner`, all addresses match. */
 export function selectedOwners(addresses?: string[]) {
   const owners =
     addresses && new Set(addresses.map((address) => address.toLowerCase()));
   return (owner: string) => owners?.has(owner.toLowerCase()) ?? true;
 }
 
+/** The operator's policy for accepting, skipping or dropping conditional orders on one chain. */
 export class FilterPolicy {
   protected config: PolicyConfig | undefined;
 
+  /** Builds the policy from the chain configuration and stores owner addresses in lowercase. */
   constructor(config: Config["networks"][number]["filterPolicy"]) {
     this.config = {
       defaultAction: FilterAction[config.defaultAction],
@@ -47,12 +49,7 @@ export class FilterPolicy {
     };
   }
 
-  /**
-   * Decide if a conditional order should be processed, ignored, or dropped base in some filtering rules
-   *
-   * @param filterParams params required for the pre-filtering, including the conditional order params, chainId and the owner contract
-   * @returns The action that should be performed with the conditional order
-   */
+  /** Returns the first matching action for the order ID, transaction, owner or handler, in that order. Otherwise returns the default action. */
   preFilter({
     conditionalOrderId: programmaticOrderId,
     transaction,
@@ -70,7 +67,6 @@ export class FilterPolicy {
       transactions,
     } = this.config;
 
-    // Find the first matching rule
     const action =
       programmaticOrderIds.get(programmaticOrderId) ||
       transactions.get(transaction) ||
@@ -84,11 +80,12 @@ export class FilterPolicy {
     return this.config.defaultAction;
   }
 
-  /** Ignore the default policy here. Only an `ACCEPT` for this owner counts. */
+  /** Returns true only for an ACCEPT entry under this owner's address. The default action doesn't count. */
   explicitlyAcceptsOwner(owner: string): boolean {
     return this.config?.owners.get(owner.toLowerCase()) === FilterAction.ACCEPT;
   }
 
+  /** Maps each configured key to its FilterAction. Lowercases the keys when `normalizeAddress` is set. */
   private convertToMap(
     object?: { [k: string]: FilterActionSchema },
     normalizeAddress = false
