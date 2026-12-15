@@ -4,7 +4,8 @@ import { ethers } from "ethers";
 import { type ChainContext } from "../../services";
 import { GPv2Settlement__factory, type ConditionalOrder } from "../../types";
 import { type AaveQuoteInputs } from "./market";
-import { recoverOrder } from "./recovery";
+import { readSettlement } from "../settlement";
+import { trackOrder } from "./tracking";
 import { GPV2SETTLEMENT, initLogging, metrics } from "../../utils";
 import { AttemptState, type AaveOrderAttempt } from "./types";
 
@@ -14,9 +15,15 @@ const owner = ethers.utils.hexZeroPad("0x01", 20);
 const uid = ethers.utils.hexZeroPad("0x1234", 56);
 const validTo = Math.floor(Date.now() / 1000) + 300;
 const abi = GPv2Settlement__factory.createInterface();
+/** Encodes the reply to Settlement's `filledAmount` call. */
 const filled = (amount: ethers.BigNumberish) =>
   abi.encodeFunctionResult("filledAmount", [amount]);
 
+/** Creates a Trade event for the given order ID with 10 units sold and 20 bought by default. */
+const trade = (orderUid: string, bought = 20) =>
+  abi.encodeEventLog("Trade", [owner, owner, owner, 10, bought, 0, orderUid]);
+
+/** Creates an accepted order with no fills and a mock provider. Each poll checks up to two blocks of events. */
 function fixture() {
   const pending = pendingAttempt(uid, validTo);
   const attempt: AaveOrderAttempt = {
@@ -44,14 +51,15 @@ function fixture() {
     provider,
     pageSize: 2,
   };
-  const poll = (blockNumber: number, timestamp: number) =>
-    recoverOrder({
+  /** Checks the saved order at the given block and resumes any unfinished event search. */
+  const poll = (blockNumber: number, timestamp: number, deadline = Infinity) =>
+    trackOrder({
       context: context as ChainContext,
       owner,
       rule,
       blockNumber,
       blockTimestamp: timestamp,
-      deadline: Infinity,
+      deadline,
       computeUid: () => uid,
       metricLabels: [],
       readInputs,
@@ -59,7 +67,15 @@ function fixture() {
   return { attempt, rule, context, provider, call, logs, readInputs, poll };
 }
 
-it("keeps a live UID when the fill counter disagrees with the signed BUY", async () => {
+it("stops before calling Settlement if the poll has no time left", async () => {
+  const f = fixture();
+  f.attempt.terms.partial = true;
+  await expect(f.poll(100, validTo - 1, 0)).rejects.toThrow(/timed out/);
+  expect(f.call).not.toHaveBeenCalled();
+  expect(f.rule.aave?.attempt).toBe(f.attempt);
+});
+
+it("keeps tracking a full-fill BUY when Settlement reports less than the signed amount", async () => {
   const f = fixture();
   f.call.mockResolvedValue(filled(1));
   expect((await f.poll(100, validTo - 1)).reason).toMatch(/differs/);
@@ -67,7 +83,7 @@ it("keeps a live UID when the fill counter disagrees with the signed BUY", async
   expect(f.readInputs).not.toHaveBeenCalled();
 });
 
-it("releases a partially filled BUY at expiry without counting a miss", async () => {
+it("stops tracking a partially filled BUY at expiry without counting a miss", async () => {
   const f = fixture();
   f.attempt.terms.partial = true;
   f.call.mockResolvedValue(filled(10));
@@ -78,8 +94,40 @@ it("releases a partially filled BUY at expiry without counting a miss", async ()
   expect(f.rule.aave?.previousMiss).toBeUndefined();
 });
 
+it("leaves the first unchecked block alone if the current block is behind it", async () => {
+  const f = fixture();
+  const result = await f.poll(99, validTo + 60);
+  expect(result.reason).toMatch(/next page/);
+  expect(f.logs).not.toHaveBeenCalled();
+  expect(f.rule.aave?.attempt?.fromBlock).toBe(100);
+});
+
+it("reads both amounts from the first matching trade after Settlement clears the total", async () => {
+  const { provider, logs } = fixture();
+  logs.mockResolvedValueOnce([
+    trade(uid),
+    trade(uid, 5),
+  ] as ethers.providers.Log[]);
+  const result = await readSettlement({
+    provider,
+    rpc: (_, call) => call(),
+    owner,
+    uid,
+    validTo,
+    blockNumber: 101,
+    blockTimestamp: validTo + 1,
+    fromBlock: 100,
+    pageSize: 2,
+  });
+  expect(result).toEqual({
+    kind: "trade",
+    sellAmount: ethers.BigNumber.from(10),
+    buyAmount: ethers.BigNumber.from(20),
+  });
+});
+
 it.each(["Trade", "OrderInvalidated"])(
-  "recovers a prior %s after expiry even when the fill slot was overwritten",
+  "finds the %s event after expiry even when Settlement no longer stores the original fill amount",
   async (name) => {
     const f = fixture();
     f.call.mockResolvedValueOnce(filled(ethers.constants.MaxUint256));
@@ -89,15 +137,17 @@ it.each(["Trade", "OrderInvalidated"])(
     expect((await f.poll(103, validTo + 60)).reason).toMatch(/next page/);
     expect(f.rule.aave?.attempt?.fromBlock).toBe(102);
 
-    const trade = (orderUid: string) =>
-      abi.encodeEventLog("Trade", [owner, owner, owner, 10, 20, 0, orderUid]);
+    // This order must buy 20 units at once. The same owner's other order buys only one.
     const event =
       name === "Trade" ? trade(uid) : abi.encodeEventLog(name, [owner, uid]);
     f.logs.mockResolvedValueOnce([
-      trade("0xab"),
+      trade("0xab", 1),
       event,
     ] as ethers.providers.Log[]);
-    await f.poll(103, validTo + 60);
+    const result = await f.poll(103, validTo + 60);
+    expect(result.reason).toContain(
+      name === "Trade" ? "filled" : "invalidated"
+    );
     expect(f.logs).toHaveBeenLastCalledWith(
       expect.objectContaining({
         address: GPV2SETTLEMENT,
@@ -120,6 +170,7 @@ it.each([
   async (samePair, previousMiss, repeated) => {
     const f = fixture();
     f.rule.aave = { attempt: f.attempt, previousMiss };
+    // Two consecutive misses count only if the order IDs differ.
     const report = jest.spyOn(metrics.repeatedAaveMissTimestamp, "labels");
     if (!samePair)
       f.readInputs.mockResolvedValue({
@@ -141,6 +192,7 @@ it("skips the resend when the registration changes during the UID lookup", async
   Object.assign(f.context, {
     orderBookApi: {
       sendOrder,
+      /** Changes the registration transaction before the Orderbook lookup fails with a 404. */
       async getOrder() {
         f.rule.tx = "new registration";
         throw apiError(404);

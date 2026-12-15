@@ -17,6 +17,7 @@ beforeEach(() => {
 });
 afterEach(() => jest.restoreAllMocks());
 
+/** Creates a pending repayment order with a mock registry and Orderbook. */
 function fixture() {
   const attempt = pendingAttempt(uid, validTo);
   const rule = { tx: "registered" } as ConditionalOrder;
@@ -32,6 +33,7 @@ function fixture() {
   const current = { context, rule, blockTimestamp: now, deadline: Infinity };
   const submit = (deadline = Infinity) =>
     submitOrder({ ...current, deadline }, attempt);
+  /** Checks the saved order at the given block time. Tests can override the check that allows a resend after a 404. */
   const poll = (blockTimestamp = now, canResend = async () => true) =>
     pollTrackedOrder({ ...current, blockTimestamp }, canResend);
   return { attempt, rule, write, sendOrder, getOrder, submit, poll };
@@ -107,6 +109,7 @@ it("releases a first definitive rejection but keeps tracking after a rejected re
   expect(await first.submit()).toMatchObject(at(now + 30));
   expect(first.rule.aave?.attempt).toBeUndefined();
 
+  // The first reply was lost. Rejecting the retry cannot tell us whether the first request succeeded.
   const resend = fixture(),
     mismatch = fixture();
   resend.sendOrder

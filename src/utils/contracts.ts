@@ -337,4 +337,5 @@ function generateCustomErrorSelectorMap(): Record<
   return CUSTOM_ERROR_SELECTOR_MAP;
 }
 
+/** The Settlement contract address used to compute order IDs and look up trades. */
 export const GPV2SETTLEMENT = "0x9008D19f58AAbD9eD0D60971565AA8510560ab41";

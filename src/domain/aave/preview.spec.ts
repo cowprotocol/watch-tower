@@ -76,6 +76,7 @@ it.each([
       blockTag: 20,
     });
 
+    // Partial fills are optional. The debt tokens must always go to the Protector's ERC-20 balance.
     if (buyBalance !== OrderBalance.ERC20) {
       expect(result).toMatchObject({
         ok: false,
@@ -104,6 +105,7 @@ it("accepts only the ERC-1271 magic value for the order digest at the selected b
     .fn()
     .mockResolvedValueOnce(EIP1271_MAGICVALUE)
     .mockResolvedValue("0xffffffff");
+  /** Checks the same order and signature at block 20 each time so only the Protector's reply changes. */
   const check = () =>
     validSignature({ isValidSignature } as never, uid, "0x12", 20, Infinity);
   expect(await check()).toBe(true);

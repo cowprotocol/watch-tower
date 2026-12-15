@@ -171,12 +171,7 @@ const TIMEOUT_ERROR_KEY = "Timeout";
  */
 export const ORDER_BOOK_API_TIMEOUT_MS = 40_000;
 
-/**
- * Watch for new blocks and check for orders to place
- *
- * @param context chain context
- * @param event block event
- */
+/** Polls the selected owners' conditional orders and submits any orders they produce, unless this is a dry run. */
 export async function checkForAndPlaceOrder(
   context: ChainContext,
   block: ethers.providers.Block,
@@ -187,6 +182,7 @@ export async function checkForAndPlaceOrder(
   const isSelected = policy.selectedOwners(addresses);
   const { ownerOrders, numOrders, numOwners } = registry;
 
+  // During startup, use the latest block to check orders registered in earlier blocks.
   const blockNumber = blockNumberOverride || block.number;
   const blockTimestamp = blockTimestampOverride || block.timestamp;
 
@@ -217,6 +213,7 @@ export async function checkForAndPlaceOrder(
   }
 
   for (const [owner, conditionalOrders] of ownerOrders.entries()) {
+    // A previous run may have saved orders for owners outside the current `--only-owner` list.
     if (!isSelected(owner)) continue;
     ownerCounter++;
     const log = getLogger({
