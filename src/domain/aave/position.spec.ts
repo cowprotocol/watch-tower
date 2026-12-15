@@ -44,6 +44,10 @@ function sizing(
       collateralLiquidity,
       debtRoundingBuffer: 1n,
     },
+    v3Totals:
+      version === AaveVersion.V3
+        ? { otherAdjustedCollateral, otherDebt }
+        : undefined,
     portfolio:
       version === AaveVersion.V4
         ? {
@@ -113,6 +117,11 @@ it.each([AaveVersion.V3, AaveVersion.V4])(
     expect(withApproval(25n)).toMatchObject({ code: capCode });
   }
 );
+
+it("counts other V3 collateral and debt when sizing a repayment", () => {
+  const totals = { otherAdjustedCollateral: 2n, otherDebt: 8n };
+  expect(sizing(AaveVersion.V3, totals).planRepayment()).toBe(15n);
+});
 
 it("accepts the V4 upper oracle bound and rejects a better price outside it", () => {
   const position = sizing(AaveVersion.V4);

@@ -14,32 +14,6 @@
   },
   {
     "type": "function",
-    "name": "collateralReserveId",
-    "inputs": [],
-    "outputs": [
-      {
-        "name": "",
-        "type": "uint256",
-        "internalType": "uint256"
-      }
-    ],
-    "stateMutability": "view"
-  },
-  {
-    "type": "function",
-    "name": "debtReserveId",
-    "inputs": [],
-    "outputs": [
-      {
-        "name": "",
-        "type": "uint256",
-        "internalType": "uint256"
-      }
-    ],
-    "stateMutability": "view"
-  },
-  {
-    "type": "function",
     "name": "isValidSignature",
     "inputs": [
       {
@@ -64,8 +38,27 @@
   },
   {
     "type": "function",
-    "name": "quoteInputs",
+    "name": "pairIds",
     "inputs": [],
+    "outputs": [
+      {
+        "name": "ids",
+        "type": "bytes32[]",
+        "internalType": "bytes32[]"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "quoteInputs",
+    "inputs": [
+      {
+        "name": "pairId",
+        "type": "bytes32",
+        "internalType": "bytes32"
+      }
+    ],
     "outputs": [
       {
         "name": "inputs",
@@ -116,6 +109,16 @@
                 "name": "maxOraclePriceDiscountBps",
                 "type": "uint16",
                 "internalType": "uint16"
+              },
+              {
+                "name": "collateralReserveId",
+                "type": "uint256",
+                "internalType": "uint256"
+              },
+              {
+                "name": "debtReserveId",
+                "type": "uint256",
+                "internalType": "uint256"
               }
             ]
           },

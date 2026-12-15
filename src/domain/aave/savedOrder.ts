@@ -71,8 +71,10 @@ export function matchesSavedOrder(
     return false;
 
   // The Protector must receive both the loan and the tokens bought to repay it.
-  const loan = JSON.parse(payload.appData).metadata.flashloan;
+  const { appCode, metadata } = JSON.parse(payload.appData);
+  const loan = metadata.flashloan;
   return (
+    appCode === `aave-${inputs.pairId}` &&
     payload.from?.toLowerCase() === owner.toLowerCase() &&
     payload.receiver?.toLowerCase() === owner.toLowerCase() &&
     payload.kind === OrderKind.BUY &&

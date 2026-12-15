@@ -109,7 +109,7 @@ async function checkRegistrationUpdate(
     state === AttemptState.Pending
       ? pending
       : { ...pending, state, payload: undefined };
-  standing.aave = { attempt, currentMarket: emitter };
+  standing.aave = { attempt };
   standing.pollResult = {
     lastExecutionTimestamp: 10,
     blockNumber: 12,

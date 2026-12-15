@@ -1,6 +1,7 @@
-import { buyBook } from "./fixtures/orderbook";
+import { buyBook, decodeProtectionQuote } from "./fixtures/orderbook";
 import { apiError } from "../orderbook/fixtures/error";
 import * as protection from "./poller";
+import { aavePairId } from "./market";
 import { computeOrderUid, Order, OrderKind } from "@cowprotocol/contracts";
 import { setGlobalAdapter } from "@cowprotocol/cow-sdk";
 import { EthersV5Adapter } from "@cowprotocol/sdk-ethers-v5-adapter";
@@ -14,7 +15,7 @@ import { join } from "node:path";
 
 import { ChainContext, type DBService } from "../../services";
 import { ComposableCoW__factory, Registry } from "../../types";
-import { GPV2SETTLEMENT, initLogging } from "../../utils";
+import { GPV2SETTLEMENT, initLogging, TimeoutError } from "../../utils";
 import { processNewOrderEvent } from "../events";
 import { checkForAndPlaceOrder } from "../polling";
 import * as ordinary from "../polling/poll";
@@ -27,6 +28,10 @@ const { defaultAbiCoder, hexZeroPad, id, parseEther } = ethers.utils;
 const address = (n: number) => hexZeroPad(ethers.utils.hexlify(n), 20);
 const [composableCow, protector, handler, pool, sellToken, buyToken, borrower] =
   [1, 2, 3, 4, 5, 6, 7].map(address);
+const alternate = address(17);
+const other = address(9);
+const pair = (token: string, market = pool) =>
+  aavePairId(market, token, buyToken);
 const cow = ComposableCoW__factory.createInterface();
 const chainId = 8453;
 const now = 1_795_433_000;
@@ -63,29 +68,45 @@ async function fixture(dryRun = false, partiallyFillable = true) {
   const state = {
     healthFactor: parseEther("1"),
     market: pool,
+    otherMarket: pool,
+    zeroLtv: undefined as string | undefined,
+    collaterals: [sellToken],
+    revoked: undefined as string | undefined,
     filled: 0n,
     allowance: parseEther("0.25"),
   };
   /** Encodes the Protector's current quote inputs. A health factor of 1.10 or lower triggers protection. */
-  const input = () =>
-    encodeQuoteInputs(
+  const input = (data: string, market: string) => {
+    const collateralToken = state.collaterals.find(
+      (token) => pair(token, market) === "0x" + data.slice(10)
+    );
+    if (!collateralToken)
+      return encodeQuoteInputs(sampleQuoteInputs({ needsProtection: false }));
+    const allowance =
+      collateralToken === state.revoked
+        ? ethers.constants.Zero
+        : state.allowance;
+    return encodeQuoteInputs(
       sampleQuoteInputs({
         needsProtection: state.healthFactor.lte(parseEther("1.10")),
         config: {
-          market: state.market,
-          collateralToken: sellToken,
+          market,
+          collateralToken,
           debtToken: buyToken,
         },
         position: {
           debt: 150_000_000,
           healthFactor: state.healthFactor,
-          collateralBalance: parseEther("0.178571428571428572"),
-          allowance: state.allowance,
+          collateralBalance: allowance.isZero()
+            ? allowance
+            : parseEther("0.178571428571428572"),
+          allowance,
         },
         flashLender: pool,
         flashLoanFeeBps: 5,
       })
     );
+  };
 
   /** Encodes a single return value using the contract's ABI type. */
   const encode = (type: string, value: unknown) =>
@@ -94,11 +115,36 @@ async function fixture(dryRun = false, partiallyFillable = true) {
   const cash = () => encode("uint256", parseEther("1000"));
   const replies = new Map(
     Object.entries({
-      "quoteInputs()": input,
+      "pairIds()": (_: string, market: string) =>
+        encode(
+          "bytes32[]",
+          market === ethers.constants.AddressZero
+            ? []
+            : state.collaterals.map((token) => pair(token, market))
+        ),
+      "quoteInputs(bytes32)": input,
+      "getUserConfiguration(address)": () =>
+        encode("uint256", state.zeroLtv ? 0b1010 : 2),
+      "getReserveAddressById(uint16)": (data: string) =>
+        encode("address", state.collaterals[Number("0x" + data.slice(10))]),
+      "getUserAccountData(address)": () =>
+        defaultAbiCoder.encode(Array(6).fill("uint256"), [
+          17_857_142_857,
+          15_000_000_000,
+          0,
+          8400,
+          0,
+          state.healthFactor,
+        ]),
       "borrower()": () => encode("address", borrower),
       // In a V3 reserve, bit 56 means active and bit 63 allows flash loans.
-      "getConfiguration(address)": () =>
-        encode("uint256", (1n << 56n) | (1n << 63n)),
+      "getConfiguration(address)": (data: string) =>
+        encode(
+          "uint256",
+          (1n << 56n) |
+            (1n << 63n) |
+            ("0x" + data.slice(-40) === state.zeroLtv ? 0n : 8000n)
+        ),
       "getReserveAToken(address)": () => encode("address", address(8)),
       "balanceOf(address)": cash,
       "totalSupply()": cash,
@@ -115,7 +161,10 @@ async function fixture(dryRun = false, partiallyFillable = true) {
   const rpc: typeof provider.call = async (tx) => {
     const reply = replies.get(String(tx.data).slice(0, 10));
     if (!reply) throw Error("Unexpected contract call " + tx.data);
-    return reply();
+    return reply(
+      String(tx.data),
+      tx.to === other ? state.otherMarket : state.market
+    );
   };
   const read = jest.spyOn(provider, "call").mockImplementation(rpc);
 
@@ -123,19 +172,7 @@ async function fixture(dryRun = false, partiallyFillable = true) {
   /** Builds a BUY order from the quote and returns it with a mock signature and the chosen fill mode. */
   const sign = jest.fn(
     async (owner: string, _params: unknown, data: string) => {
-      const [sellToken, buyToken, sellAmount, buyAmount, appData, validTo] =
-        defaultAbiCoder.decode(
-          ["address", "address", "uint256", "uint256", "bytes32", "uint32"],
-          data
-        );
-      const trade = {
-        sellToken,
-        buyToken,
-        sellAmount,
-        buyAmount,
-        appData,
-        validTo,
-      };
+      const trade = decodeProtectionQuote(data);
       return {
         signature: "0x1234",
         order: {
@@ -229,12 +266,91 @@ async function fixture(dryRun = false, partiallyFillable = true) {
     rpc,
     sign,
     getOrder,
+    getQuote,
+    clock,
     sendOrder,
     register,
     poll,
     restart,
   };
 }
+
+it("skips a V3 sale that needs the exact debt to clear before interest accrues", async () => {
+  const f = await fixture();
+  f.state.collaterals.push(alternate);
+  f.state.zeroLtv = alternate;
+  await f.poll();
+  expect(f.sendOrder.mock.calls[0][0].sellToken).toBe(alternate);
+  expect(f.getQuote).toHaveBeenCalledTimes(1);
+});
+
+it("skips a revoked allowance, then stops at the first usable pair", async () => {
+  const f = await fixture();
+  f.state.collaterals = [address(18), alternate, sellToken];
+  f.state.revoked = address(18);
+  await f.poll();
+  expect(f.sendOrder.mock.calls[0][0].sellToken).toBe(alternate);
+  expect(f.getQuote).toHaveBeenCalledTimes(1);
+  expect(f.sign).toHaveBeenCalledTimes(1);
+});
+
+it.each(["timeout", "no liquidity"])(
+  "tries the next pair after %s while time remains for signing",
+  async (failure) => {
+    const f = await fixture();
+    f.state.collaterals.push(alternate);
+    jest.useFakeTimers({
+      doNotFake: ["performance", "Date", "nextTick", "setImmediate"],
+    });
+    try {
+      if (failure === "timeout") {
+        f.getQuote.mockImplementationOnce(() => {
+          // The first price never arrives. Ten seconds is its share of this 30-second poll.
+          setImmediate(() => {
+            f.clock.mockReturnValue((now + 10) * 1000);
+            jest.advanceTimersByTime(10_000);
+          });
+          return Promise.race([]);
+        });
+      } else f.getQuote.mockRejectedValueOnce(apiError(404, "NoLiquidity"));
+      await f.poll();
+      expect(
+        f.getQuote.mock.calls.map(([request]) => request.sellToken)
+      ).toEqual([sellToken, alternate]);
+      expect(f.sendOrder.mock.calls[0][0].sellToken).toBe(alternate);
+    } finally {
+      jest.useRealTimers();
+    }
+  }
+);
+
+it("stops the whole poll on a rate limit", async () => {
+  const f = await fixture();
+  f.state.collaterals.push(alternate);
+  f.getQuote.mockRejectedValueOnce(apiError(429, undefined, "45"));
+  await f.poll();
+  expect(f.rule().pollResult?.result).toMatchObject({
+    result: PollResultCode.TRY_AT_EPOCH,
+    epoch: now + 45,
+  });
+  expect(f.getQuote).toHaveBeenCalledTimes(1);
+  expect(f.sendOrder).not.toHaveBeenCalled();
+});
+
+it("reports incomplete selection when the shared deadline expires", async () => {
+  const f = await fixture();
+  f.state.collaterals.push(alternate);
+  f.getQuote.mockImplementationOnce(async () => {
+    f.clock.mockReturnValue((now + 31) * 1000);
+    throw new TimeoutError("BUY", 10_000);
+  });
+  await f.poll();
+  expect(f.rule().pollResult?.result).toMatchObject({
+    reason: expect.stringMatching(/1 of 2 pairs/),
+  });
+  expect(f.getQuote).toHaveBeenCalledTimes(1);
+  expect(f.sendOrder).not.toHaveBeenCalled();
+});
 
 it.each([false, true])("resends the same UID (partial %s)", async (partial) => {
   const f = await fixture(false, partial);
@@ -244,15 +360,28 @@ it.each([false, true])("resends the same UID (partial %s)", async (partial) => {
   expect(original?.state).toBe(AttemptState.Pending);
   expect(original?.payload?.partiallyFillable).toBe(partial);
   expect(original?.terms.partial !== undefined).toBe(partial);
-  expect(ethers.utils.hexDataLength(f.sign.mock.calls[0][2])).toBe(6 * 32);
+  expect(original?.payload?.appData).toContain(pair(sellToken));
 
   await f.restart();
   f.getOrder.mockRejectedValue(apiError(404));
 
+  // A removed pair can come back. Keep tracking the original order without switching to the replacement.
+  f.state.collaterals = [alternate];
+  f.read.mockClear();
+  await f.poll(1);
+  expect(
+    f.read.mock.calls.some(([tx]) =>
+      String(tx.data).startsWith(id("pairIds()").slice(0, 10))
+    )
+  ).toBe(false);
+  expect(f.sendOrder).toHaveBeenCalledTimes(1);
+  expect(f.rule().aave?.attempt?.uid).toBe(original?.uid);
+  f.state.collaterals.push(sellToken);
+
   // After a 404, revoked approval prevents a resend. Watchtower still tracks the original ID.
   const allowance = f.state.allowance;
   f.state.allowance = ethers.constants.Zero;
-  await f.poll(1);
+  await f.poll(2);
   expect(f.sendOrder).toHaveBeenCalledTimes(1);
   expect(f.rule().aave?.attempt?.uid).toBe(original?.uid);
 
@@ -269,12 +398,12 @@ it.each([false, true])("resends the same UID (partial %s)", async (partial) => {
     }
     return result;
   });
-  await f.poll(2);
+  await f.poll(3);
   expect(f.sendOrder).toHaveBeenCalledTimes(1);
   expect(f.rule().tx).toBe(id("edited while validating"));
 
   f.read.mockImplementation(f.rpc);
-  await f.poll(3);
+  await f.poll(4);
   expect(f.getOrder).toHaveBeenCalledWith(original?.uid, expect.anything());
   expect(f.sendOrder.mock.calls.map(([payload]) => payload)).toEqual([
     original?.payload,
@@ -287,6 +416,22 @@ it.each([false, true])("resends the same UID (partial %s)", async (partial) => {
   expect(f.sign).toHaveBeenCalledTimes(1);
 });
 
+it("lets a removed pair expire before submitting its replacement", async () => {
+  const f = await fixture();
+  await f.poll();
+  f.state.collaterals = [alternate];
+  jest.spyOn(f.context.provider, "getLogs").mockResolvedValue([]);
+  await f.poll(25);
+  expect(f.rule().aave?.attempt).toBeDefined();
+  await f.poll(26);
+  expect(f.rule().aave?.attempt).toBeUndefined();
+  await f.poll(27);
+  expect(f.sendOrder.mock.calls.map(([order]) => order.sellToken)).toEqual([
+    sellToken,
+    alternate,
+  ]);
+});
+
 it("keeps the same partial BUY through a restart and a return to the trigger", async () => {
   const f = await fixture();
   await f.poll();
@@ -294,6 +439,7 @@ it("keeps the same partial BUY through a restart and a return to the trigger", a
   expect(parent?.terms.partial).toBe(true);
 
   f.state.healthFactor = parseEther("1.15");
+  f.state.collaterals = [alternate];
   f.state.filled = 6000n;
   await f.poll(1);
   await f.restart();
@@ -302,6 +448,7 @@ it("keeps the same partial BUY through a restart and a return to the trigger", a
     state: AttemptState.Accepted,
   });
 
+  f.state.collaterals.push(sellToken);
   await f.register(protector, handler, "updated config");
   f.state.healthFactor = parseEther("1.10");
   await f.poll(2);
@@ -314,6 +461,7 @@ it("keeps the same partial BUY through a restart and a return to the trigger", a
   f.state.filled = 0n;
   await f.poll(4);
   expect(f.sendOrder).toHaveBeenCalledTimes(2);
+  expect(f.sendOrder.mock.calls[1][0].sellToken).toBe(alternate);
   expect(f.rule().aave?.attempt?.uid).not.toBe(parent?.uid);
 });
 
@@ -335,6 +483,7 @@ it("recovers a BUY filled in one trade without submitting a second order", async
 
 it("retries a mismatched preview on the next block without submitting it", async () => {
   const f = await fixture();
+  f.state.collaterals.push(alternate);
   const sign = f.sign.getMockImplementation();
   if (!sign) throw new Error("Missing preview fixture");
   f.sign.mockImplementationOnce(async (...args) => {
@@ -364,9 +513,7 @@ it("previews once in dry run without delaying the first live poll after restart"
   expect(f.sendOrder).toHaveBeenCalledTimes(1);
 });
 
-it("allows only one live order for a borrower and market across two protectors and overlapping polls", async () => {
-  const f = await fixture();
-  const other = address(9);
+async function addOtherProtector(f: Awaited<ReturnType<typeof fixture>>) {
   Object.assign(f.context, {
     addresses: [protector, other],
     aaveDeployments: {
@@ -375,6 +522,27 @@ it("allows only one live order for a borrower and market across two protectors a
     },
   });
   await f.register(other);
+}
+
+it("keeps an edited partial order live without blocking a second market", async () => {
+  const f = await fixture();
+  await f.poll();
+  const uid = f.rule().aave?.attempt?.uid;
+  f.state.filled = 6000n;
+  await f.register(protector, handler, "edited");
+  f.state.otherMarket = address(15);
+  await addOtherProtector(f);
+  await f.poll(1);
+  expect(f.rule().aave?.attempt?.uid).toBe(uid);
+  expect(f.rule(other).aave?.attempt?.terms.position.market).toBe(
+    ethers.utils.getAddress(f.state.otherMarket)
+  );
+  expect(f.sendOrder).toHaveBeenCalledTimes(2);
+});
+
+it("allows only one live order for a borrower and market across two protectors and overlapping polls", async () => {
+  const f = await fixture();
+  await addOtherProtector(f);
   await Promise.all([f.poll(), f.poll()]);
 
   expect(f.sendOrder).toHaveBeenCalledTimes(1);

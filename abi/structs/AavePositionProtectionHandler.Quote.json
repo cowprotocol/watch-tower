@@ -24,7 +24,7 @@
       "internalType": "uint256"
     },
     {
-      "name": "appData",
+      "name": "pairId",
       "type": "bytes32",
       "internalType": "bytes32"
     },

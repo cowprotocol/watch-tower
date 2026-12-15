@@ -1,3 +1,4 @@
+import { ethers } from "ethers";
 import type {
   OrderBookApi,
   OrderQuoteRequest,
@@ -39,5 +40,24 @@ export function buyBook(
       const sellAmount = (gross - BigInt(feeAmount)).toString();
       return response(request, { buyAmount, sellAmount, feeAmount }, overrides);
     }),
+  };
+}
+
+/** Rebuilds the signed fields from the handler's ABI, independently of the Watchtower encoder. */
+export function decodeProtectionQuote(data: string) {
+  const [fields, suffix] = ethers.utils.defaultAbiCoder.decode(
+    ["(address,address,uint256,uint256,bytes32,uint32)", "string"],
+    data
+  );
+  const [sellToken, buyToken, sellAmount, buyAmount, pairId, validTo] = fields;
+  const appData = ethers.utils.id(`{"appCode":"aave-${pairId}",${suffix}`);
+  return {
+    sellToken,
+    buyToken,
+    sellAmount,
+    buyAmount,
+    pairId,
+    validTo,
+    appData,
   };
 }

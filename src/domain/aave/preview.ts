@@ -1,4 +1,4 @@
-import { type Order, OrderKind } from "@cowprotocol/contracts";
+import { OrderKind } from "@cowprotocol/contracts";
 import {
   BuyTokenDestination,
   OrderCreation,
@@ -12,18 +12,23 @@ import { aaveRpc } from "./request";
 import { QuoteError, quoteFailure } from "./outcome";
 import type { quoteAaveProtection } from "./quote";
 
-/** The token addresses, amounts, appData hash and expiry the handler needs to build the order. */
-type ProtectionQuoteInput = Pick<
-  Order,
-  "sellToken" | "buyToken" | "sellAmount" | "buyAmount" | "appData" | "validTo"
+type PricedRepayment = Extract<
+  Awaited<ReturnType<typeof quoteAaveProtection>>,
+  { ok: true }
 >;
-
-// The Quote ABI comes from the first argument of AavePositionProtectionHandlerTest.testFuzz_buildsOrderFromQuote in composable-cow at ac2b7c7.
 const quoteType = ethers.utils.ParamType.from(quoteAbi);
 
-/** Encodes the six quote fields as one Solidity struct, matching abi.encode(quote). */
-export function encodeProtectionQuote(quote: ProtectionQuoteInput): string {
-  return ethers.utils.defaultAbiCoder.encode([quoteType], [quote]);
+/** Encodes the pair ID and everything after appCode in the signed JSON document. */
+export function encodeProtectionQuote({
+  order,
+  pairId,
+  appData,
+}: PricedRepayment): string {
+  const suffix = appData.slice(appData.indexOf(",") + 1);
+  return ethers.utils.defaultAbiCoder.encode(
+    [quoteType, "bytes"],
+    [{ ...order, pairId }, ethers.utils.toUtf8Bytes(suffix)]
+  );
 }
 
 /** Checks the signed order from ComposableCoW against the quote. Returns the order and its Orderbook request on success. */
@@ -31,11 +36,11 @@ export async function prepareAaveOrder(
   contract: Pick<ComposableCoW, "interface" | "getTradeableOrderWithSignature">,
   owner: string,
   params: ConditionalOrder["params"],
-  quote: Extract<Awaited<ReturnType<typeof quoteAaveProtection>>, { ok: true }>,
+  quote: PricedRepayment,
   blockNumber: number,
   deadline: number
 ) {
-  const offchainInput = encodeProtectionQuote(quote.order);
+  const offchainInput = encodeProtectionQuote(quote);
   const { order: returnedOrder, signature } = await aaveRpc(
     deadline,
     "Aave signature preview",

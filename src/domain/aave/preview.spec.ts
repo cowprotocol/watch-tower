@@ -12,7 +12,8 @@ import { QuoteError } from "./outcome";
 
 const { hexZeroPad, id } = ethers.utils;
 const owner = hexZeroPad("0x01", 20);
-const appData = "{}";
+const pairId = id("WETH to USDC");
+const appData = `{"appCode":"aave-${pairId}","metadata":{}}`;
 const order = {
   sellToken: hexZeroPad("0x02", 20),
   buyToken: hexZeroPad("0x03", 20),
@@ -30,6 +31,7 @@ const order = {
 const quote = {
   ok: true as const,
   order,
+  pairId,
   appData,
   quoteId: undefined,
   principal: 99n,

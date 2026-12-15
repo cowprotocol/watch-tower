@@ -2,6 +2,8 @@ import { Order, OrderBalance, OrderKind } from "@cowprotocol/contracts";
 import { AppDataSdk } from "@cowprotocol/cow-sdk";
 import {
   OrderBookApi,
+  OrderBookApiError,
+  PriceEstimationError,
   OrderKind as QuoteKind,
   type OrderQuoteRequest,
   OrderQuoteSideKindBuy,
@@ -11,23 +13,41 @@ import {
 } from "@cowprotocol/sdk-order-book";
 import { ethers } from "ethers";
 
-import { withTimeout } from "../../utils/timeout";
+import { TimeoutError, withTimeout } from "../../utils/timeout";
 import { needsQuote, type AaveQuoteInputs } from "./market";
 import { AavePosition, loanRepayment } from "./position";
 import {
   AaveInputError,
   AaveInputIssue,
-  aaveErrorReason,
   QuoteError,
   quoteFailure,
 } from "./outcome";
 import { AAVE_REQUEST_TIMEOUT_MS, SINGLE_ORDERBOOK_ATTEMPT } from "./request";
 
 const SELL_FALLBACK_BUDGET_DIVISOR = 3;
-// The gas limit rounds up the highest signature verification cost measured on the V3 and V4 forks.
-const AAVE_SIGNATURE_GAS = 150_000;
+// The four-asset V4 fork uses about 147k gas for ERC-1271. Allow for additional active reserves.
+const AAVE_SIGNATURE_GAS = 200_000;
 
 const appDataSdk = new AppDataSdk();
+
+/** Only pair-specific pricing errors allow another quote. Service failures and invalid replies stop the poll. */
+function unavailablePair(error: unknown) {
+  if (error instanceof TimeoutError)
+    return quoteFailure(QuoteError.QUOTE_UNAVAILABLE, error.message);
+  if (error instanceof OrderBookApiError) {
+    const type = (error.body as PriceEstimationError | undefined)?.errorType;
+    const { NO_LIQUIDITY, UNSUPPORTED_TOKEN, QUOTE_NOT_VERIFIED } =
+      PriceEstimationError.errorType;
+    if (
+      [400, 404].includes(error.response.status) &&
+      (type === NO_LIQUIDITY ||
+        type === UNSUPPORTED_TOKEN ||
+        type === QUOTE_NOT_VERIFIED)
+    )
+      return quoteFailure(QuoteError.QUOTE_UNAVAILABLE, type);
+  }
+  throw error;
+}
 
 /** Returns a quote for buying enough debt tokens to repay the flash loan and fee, or a reason the quote failed. */
 export async function quoteAaveProtection(
@@ -43,7 +63,7 @@ export async function quoteAaveProtection(
     return quoteFailure(QuoteError.LOAN_UNAVAILABLE);
 
   const sizing = new AavePosition(inputs);
-  if (inputs.portfolio && sizing.pairCannotReachTarget)
+  if (sizing.pairCannotReachTarget)
     return quoteFailure(QuoteError.PAIR_UNREACHABLE);
 
   // The first estimate uses the oracle price and the borrower's discount limit. The Orderbook price may change how much we repay.
@@ -64,18 +84,13 @@ export async function quoteAaveProtection(
     ? deadline - Math.floor(budgetMs / SELL_FALLBACK_BUDGET_DIVISOR)
     : deadline;
 
-  const buyQuote = priceBuyWithOneResize(
+  const buyResult = await priceBuyWithOneResize(
     request,
     sizing,
     principal,
     buyDeadline
-  );
-  if (!inputs.portfolio) return buyQuote;
-
-  const buyResult = await buyQuote.catch((error) =>
-    quoteFailure(QuoteError.QUOTE_UNAVAILABLE, aaveErrorReason(error))
-  );
-  if (buyResult.ok) return buyResult;
+  ).catch(unavailablePair);
+  if (!inputs.portfolio || buyResult.ok) return buyResult;
 
   // The SELL quote tells us how many debt tokens the available collateral would buy. We use that rate for the original loan amount.
   const buy = loanRepayment(principal, inputs.flashLoanFeeBps.toBigInt());
@@ -104,7 +119,7 @@ export async function quoteAaveProtection(
       ...checks,
     };
   } catch (error) {
-    const sellFailure = aaveErrorReason(error);
+    const sellFailure = unavailablePair(error).reason;
     return quoteFailure(
       QuoteError.QUOTE_UNAVAILABLE,
       `BUY quote failed (${buyResult.reason}). SELL fallback failed (${sellFailure}).`
@@ -163,9 +178,10 @@ async function fetchProtectionQuote(
   const isBuy = sellBudget === undefined;
   const buyAmount = loanRepayment(principal, inputs.flashLoanFeeBps.toBigInt());
 
-  // The signature covers the hash of appData, which includes the loan amount. A different amount needs a new hash.
-  const document = await appDataSdk.generateAppDataDoc({
-    appCode: "aave-protection-poc",
+  // The handler reconstructs the first field from the approved pair ID before hashing the loan instructions.
+  const pairId = inputs.pairId;
+  const { appCode, ...document } = await appDataSdk.generateAppDataDoc({
+    appCode: `aave-${pairId}`,
     metadata: {
       flashloan: {
         liquidityProvider: flashLender,
@@ -176,7 +192,7 @@ async function fetchProtectionQuote(
       },
     },
   });
-  const appData = JSON.stringify(document);
+  const appData = JSON.stringify({ appCode, ...document });
   const appDataHash = ethers.utils.id(appData);
 
   const terms = {
@@ -249,6 +265,7 @@ async function fetchProtectionQuote(
 
   return {
     swap,
+    pairId,
     principal,
     order: {
       ...terms,

@@ -1,6 +1,7 @@
 import { ethers } from "ethers";
 import { AavePositionProtector__factory } from "../../../types";
 import type { IAavePositionProtector } from "../../../types/generated/AavePositionProtector";
+import { configuredPairId } from "../market";
 
 /** The Solidity struct the Protector returns from quoteInputs. */
 type QuoteInputs = IAavePositionProtector.PositionQuoteDataStruct;
@@ -38,6 +39,8 @@ export function sampleQuoteInputs({
       debtToken: AddressZero,
       targetHF: parseEther("1.20"),
       maxOraclePriceDiscountBps: 300,
+      collateralReserveId: 0,
+      debtReserveId: 0,
       ...config,
     },
     position: {
@@ -58,11 +61,11 @@ export function encodeQuoteInputs(inputs: QuoteInputs) {
 }
 
 /** Returns the sample reply decoded with the Protector ABI so token amounts have the same types as in a real call. */
-export function decodedQuoteInputs(
-  overrides: Overrides
-): IAavePositionProtector.PositionQuoteDataStructOutput {
-  return protector.decodeFunctionResult(
-    "quoteInputs",
-    encodeQuoteInputs(sampleQuoteInputs(overrides))
-  )[0];
+export function decodedQuoteInputs(overrides: Overrides) {
+  const inputs: IAavePositionProtector.PositionQuoteDataStructOutput =
+    protector.decodeFunctionResult(
+      "quoteInputs",
+      encodeQuoteInputs(sampleQuoteInputs(overrides))
+    )[0];
+  return { ...inputs, pairId: configuredPairId(inputs.config) };
 }

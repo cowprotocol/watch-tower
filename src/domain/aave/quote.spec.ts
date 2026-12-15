@@ -7,7 +7,9 @@ import {
 } from "@cowprotocol/sdk-order-book";
 import { ethers } from "ethers";
 
-import { buyBook, response } from "./fixtures/orderbook";
+import { TimeoutError } from "../../utils/timeout";
+import { apiError } from "../orderbook/fixtures/error";
+import { buyBook, decodeProtectionQuote, response } from "./fixtures/orderbook";
 import { decodedQuoteInputs } from "./fixtures/quoteInputs";
 import { type AaveQuoteInputs } from "./market";
 import { encodeProtectionQuote } from "./preview";
@@ -40,6 +42,7 @@ function snapshot({ config, position, ...rest }: InputOverrides = {}) {
   });
   return {
     ...inputs,
+    v3Totals: { otherAdjustedCollateral: 0n, otherDebt: 0n },
     limits: {
       version: AaveVersion.V3,
       borrower: protector,
@@ -52,13 +55,17 @@ function snapshot({ config, position, ...rest }: InputOverrides = {}) {
 
 /** Creates a V4 position with the same balances as snapshot() and any extra debt from other reserves. */
 function portfolio(overrides: InputOverrides = {}, otherDebt = 0n) {
-  const base = snapshot(overrides);
+  const base = snapshot({
+    ...overrides,
+    config: { debtReserveId: 7, ...overrides.config },
+  });
   return {
     ...base,
+    v3Totals: undefined,
     limits: { ...base.limits, version: AaveVersion.V4, debtRoundingBuffer: 1n },
     portfolio: {
-      collateralReserveId: "0",
-      debtReserveId: "7",
+      collateralReserveId: base.config.collateralReserveId.toString(),
+      debtReserveId: base.config.debtReserveId.toString(),
       otherAdjustedCollateral: 0n,
       otherDebt,
     },
@@ -114,7 +121,7 @@ it("buys the principal and premium by the borrower's earlier expiry", async () =
   expect(api.getQuote.mock.calls[0][0]).toMatchObject({
     kind: OrderKind.BUY,
     buyAmountAfterFee: repayment.toString(),
-    verificationGasLimit: 150_000,
+    verificationGasLimit: 200_000,
     validTo,
   });
   expect(result.order).toMatchObject({
@@ -149,7 +156,12 @@ it("prices an eligible V4 portfolio from its live collateral and debt", async ()
   checkTarget(result, inputs);
 });
 
-it.each(["unavailable", "outside tolerance", "exaggerated SELL"] as const)(
+it.each([
+  "unavailable",
+  "timeout",
+  "outside tolerance",
+  "exaggerated SELL",
+] as const)(
   "uses a V4 SELL estimate to price a BUY when the market is %s",
   async (scenario) => {
     const inputs = portfolio();
@@ -159,7 +171,9 @@ it.each(["unavailable", "outside tolerance", "exaggerated SELL"] as const)(
     const api = {
       getQuote: jest.fn(async (request: OrderQuoteRequest) => {
         if ("buyAmountAfterFee" in request) {
-          if (scenario !== "outside tolerance") throw Error("NoLiquidity");
+          if (scenario === "timeout") throw new TimeoutError("BUY", 1);
+          if (scenario !== "outside tolerance")
+            throw apiError(404, "NoLiquidity");
           // One wei buys a millionth of a USDC here, far more than V4 allows at the oracle price.
           return response(request, {
             buyAmount: request.buyAmountAfterFee,
@@ -212,17 +226,34 @@ it.each(["unavailable", "outside tolerance", "exaggerated SELL"] as const)(
   }
 );
 
+it.each([apiError(429), apiError(503), Error("offline")])(
+  "stops V4 pricing on an Orderbook failure %s",
+  async (error) => {
+    const api = buyBook();
+    api.getQuote.mockRejectedValue(error);
+    await expect(quote(api, portfolio())).rejects.toBe(error);
+    expect(api.getQuote).toHaveBeenCalledTimes(1);
+    api.getQuote.mockRejectedValueOnce(apiError(404, "NoLiquidity"));
+    await expect(quote(api, portfolio())).rejects.toBe(error);
+  }
+);
+
 const noLoan = snapshot();
 noLoan.limits.flashLiquidity = 0n;
 const noWithdrawal = portfolio();
 noWithdrawal.limits.collateralLiquidity = 0n;
 const tooMuchDebt = portfolio({}, parseUnits("100", 8).toBigInt());
+const tooMuchV3Debt = snapshot();
+tooMuchV3Debt.v3Totals.otherDebt = tooMuchDebt.portfolio.otherDebt;
+const dust = snapshot({ position: { collateralBalance: 1 } });
 const healthy = snapshot({ needsProtection: false });
 it.each([
   ["healthy", healthy, QuoteError.QUOTE_UNAVAILABLE],
   ["no lender cash", noLoan, QuoteError.LOAN_UNAVAILABLE],
+  ["rounding uses all collateral", dust, QuoteError.PAIR_UNREACHABLE],
   ["no withdrawal cash", noWithdrawal, QuoteError.PAIR_UNREACHABLE],
   ["other debt prevents recovery", tooMuchDebt, QuoteError.PAIR_UNREACHABLE],
+  ["other V3 debt", tooMuchV3Debt, QuoteError.PAIR_UNREACHABLE],
 ] as const)("skips the Orderbook when %s", async (_, inputs, code) => {
   const api = buyBook();
   expect(await quote(api, inputs)).toMatchObject({ ok: false, code });
@@ -355,10 +386,6 @@ it.each([
     { flashLoanFeeBps: 0, position: { collateralFactorBps: 9600 } },
     "Refresh the position collateral configuration",
   ],
-  [
-    { position: { collateralBalance: 1 } },
-    "collateral approval or supply cannot cover the target",
-  ],
 ] as const)(
   "skips pricing an unusable position %o",
   async (overrides, reason) => {
@@ -382,25 +409,28 @@ it.each([
   );
 });
 
-it("encodes the handler quote in Solidity field order", () => {
-  const order = {
-    sellToken: protector,
-    buyToken: market,
-    sellAmount: "42",
-    buyAmount: "31",
-    appData: id("standard app data"),
-    validTo: 99,
-  };
-  // Fixed values in Solidity field order catch a change to the local Quote ABI.
-  const words = [
-    "1",
-    "2",
-    "2a",
-    "1f",
-    "6686a01a7a1921026ec957a6fab32a06ee282b64d5800d4b9d4d721b548ec748",
-    "63",
-  ];
-  expect(encodeProtectionQuote(order)).toBe(
-    "0x" + words.map((word) => word.padStart(64, "0")).join("")
+it("binds the signed quote to the V4 reserve IDs even if both tokens match", async () => {
+  const api = buyBook();
+  const orders = await Promise.all(
+    [7, 8].map(async (debtReserveId) => {
+      const result = await quote(api, portfolio({ config: { debtReserveId } }));
+      if (!result.ok) throw Error(result.reason);
+      const decoded = decodeProtectionQuote(encodeProtectionQuote(result));
+      expect({
+        ...decoded,
+        sellAmount: decoded.sellAmount.toString(),
+        buyAmount: decoded.buyAmount.toString(),
+      }).toEqual({
+        sellToken: collateral,
+        buyToken: debt,
+        sellAmount: result.order.sellAmount,
+        buyAmount: result.order.buyAmount,
+        pairId: result.pairId,
+        appData: result.order.appData,
+        validTo: expiry,
+      });
+      return decoded.appData;
+    })
   );
+  expect(orders[0]).not.toBe(orders[1]);
 });
