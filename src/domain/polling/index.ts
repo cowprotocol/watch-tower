@@ -184,7 +184,8 @@ export async function checkForAndPlaceOrder(
   blockNumberOverride?: number,
   blockTimestampOverride?: number
 ) {
-  const { chainId, registry, filterPolicy } = context;
+  const { chainId, registry, filterPolicy, addresses } = context;
+  const isSelected = policy.selectedOwners(addresses);
   const { ownerOrders, numOrders, numOwners } = registry;
 
   const blockNumber = blockNumberOverride || block.number;
@@ -217,6 +218,7 @@ export async function checkForAndPlaceOrder(
   }
 
   for (const [owner, conditionalOrders] of ownerOrders.entries()) {
+    if (!isSelected(owner)) continue;
     ownerCounter++;
     const log = getLogger({
       ...loggerParams,

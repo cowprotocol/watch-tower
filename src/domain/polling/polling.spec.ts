@@ -8,6 +8,7 @@ import {
 import { ConditionalOrder, OrderStatus, Registry } from "../../types";
 import { WATCHDOG_TIMEOUT_DEFAULT_SECS } from "../../services/chain";
 import { initLogging, withTimeout } from "../../utils";
+import { FilterAction, FilterPolicy } from "./filtering/policy";
 import { PollResultCode } from "@cowprotocol/sdk-composable";
 
 initLogging({});
@@ -144,6 +145,41 @@ describe("postDiscreteOrder", () => {
 
     expect(result).toMatchObject({ result: PollResultCode.UNEXPECTED_ERROR });
     expect((result as { reason: string }).reason).toContain("socket hang up");
+  });
+});
+
+describe("stored order owner filters", () => {
+  const configuredOwner = "0x00000000000000000000000000000000000000Ab";
+  const storedOwner = configuredOwner.toLowerCase();
+  it.each([
+    [configuredOwner, storedOwner],
+    [storedOwner, configuredOwner],
+  ])("checks only %s when the registry uses %s", async (selected, owner) => {
+    const params = { handler: "0xhandler", salt: "0xsalt", staticInput: "0x" };
+    const order = () => new Set([{ id: "0xid", tx: "0xtx", params }]);
+    const ownerOrders = new Map([
+      [owner, order()],
+      ["0xother", order()],
+    ]);
+    const policy = new FilterPolicy({
+      defaultAction: "DROP",
+      owners: { [selected]: "ACCEPT" },
+    });
+    const preFilter = jest.fn(
+      (input: Parameters<FilterPolicy["preFilter"]>[0]) => {
+        expect(policy.preFilter(input)).toBe(FilterAction.ACCEPT);
+        return FilterAction.SKIP;
+      }
+    );
+    const context = {
+      chainId: 1,
+      addresses: [selected],
+      filterPolicy: { preFilter },
+      registry: { ownerOrders, prune: () => 0, write: jest.fn() },
+    };
+    const block = { number: 1, timestamp: 1 };
+    await checkForAndPlaceOrder(context as never, block as never);
+    expect(preFilter.mock.calls.map(([input]) => input.owner)).toEqual([owner]);
   });
 });
 
