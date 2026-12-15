@@ -112,6 +112,7 @@ export class ChainContext {
   readonly dryRun: boolean;
   readonly watchdogTimeout: number;
   readonly addresses?: string[];
+  readonly aavePollingConcurrency?: number;
   readonly aaveProtectionHandler?: string;
   readonly aaveDeployments?: Record<string, AaveDeployment>;
   readonly processEveryNumBlocks: number;
