@@ -1,0 +1,48 @@
+/** Poll results are public. Use these messages instead of raw RPC errors. */
+export enum AaveInputIssue {
+  UnverifiedDeployment = "Missing verified Aave deployment",
+  CodeMismatch = "Aave Protector code differs from the verified deployment",
+  InvalidDebtIndex = "Invalid Aave debt index",
+  InvalidReserveIds = "Invalid Aave reserve IDs",
+  ReservePairChanged = "Aave reserve pair changed",
+  InvalidReservePrice = "Invalid Aave portfolio oracle price",
+  PortfolioTimeout = "Aave portfolio read budget elapsed",
+  MissingLimits = "Missing Aave market limits",
+  InvalidPrice = "Invalid Aave oracle price",
+  InvalidDiscount = "Invalid Aave oracle discount",
+  TargetAlreadyMet = "The latest Aave collateral factor already meets the target. Refresh the position collateral configuration before selling.",
+  InsufficientCollateral = "Aave collateral approval or supply cannot cover the target",
+  UnreachableTarget = "Aave target health factor is unreachable even at the Aave oracle price",
+}
+
+export class AaveInputError extends Error {
+  constructor(readonly issue: AaveInputIssue) {
+    super(issue);
+    this.name = "AaveInputError";
+  }
+}
+
+/** The error code tells the caller whether to try another amount or price. */
+export enum QuoteError {
+  LOAN_UNAVAILABLE = "LOAN_UNAVAILABLE",
+  PAIR_UNREACHABLE = "PAIR_UNREACHABLE",
+  ABOVE_ORACLE = "ABOVE_ORACLE",
+  BELOW_ORACLE = "BELOW_ORACLE",
+  COLLATERAL_BUDGET = "COLLATERAL_BUDGET",
+  TARGET_MISSED = "TARGET_MISSED",
+}
+
+const reasons: Record<QuoteError, string> = {
+  LOAN_UNAVAILABLE: "The flash lender cannot fund this repayment.",
+  PAIR_UNREACHABLE:
+    "Target unreachable with this pair at the current prices and limits.",
+  ABOVE_ORACLE:
+    "quote is above the Aave oracle price by more than the configured slippage",
+  BELOW_ORACLE: "quote is below the Aave oracle price after fees",
+  COLLATERAL_BUDGET: "quote exceeds the Aave collateral budget after fees",
+  TARGET_MISSED: "quote projects a health factor below the target",
+};
+
+export function quoteFailure(code: QuoteError, reason: string = reasons[code]) {
+  return { ok: false as const, code, reason };
+}

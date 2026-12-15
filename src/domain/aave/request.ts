@@ -1,0 +1,1 @@
+export const AAVE_REQUEST_TIMEOUT_MS = 15_000;
