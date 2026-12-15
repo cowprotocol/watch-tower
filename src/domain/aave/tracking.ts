@@ -29,7 +29,7 @@ export type TrackingContext = {
   computeUid: (order: Order) => string;
   metricLabels: string[];
   /** Reads the borrower's position before a resend, while an order is open or after it expires without a trade. */
-  readInputs: () => Promise<AaveQuoteInputs | undefined>;
+  readInputs: () => Promise<AaveQuoteInputs>;
 };
 
 /** Checks whether the saved repayment traded, retries it if eligible and returns when to poll again. */
@@ -96,7 +96,7 @@ export async function trackOrder(
   const inputs = await poll.readInputs();
   // The borrower's health factor can fall below the trigger again before the order expires.
   if (blockTimestamp <= tracked.validTo) {
-    if (!inputs?.needsProtection || !inputs.limits)
+    if (!inputs.needsProtection || !inputs.limits)
       return retry(
         "The accepted order cannot execute with the current position, trigger or permissions."
       );
@@ -150,7 +150,7 @@ function checkOrderbook(poll: TrackingContext, attempt: AaveOrderAttempt) {
     if (rule.tx !== registrationTx) return false;
     const inputs = await poll.readInputs();
     if (
-      !inputs?.needsProtection ||
+      !inputs.needsProtection ||
       !savedTermsFit(inputs, attempt) ||
       !matchesSavedOrder(owner, attempt, payload, inputs, poll.computeUid)
     )
@@ -177,12 +177,12 @@ function recordExpiry(
   { context, owner, blockNumber }: TrackingContext,
   state: AaveRuleState,
   tracked: AaveOrderAttempt,
-  inputs: AaveQuoteInputs | undefined
+  inputs: AaveQuoteInputs
 ) {
   const { terms, uid } = tracked;
   if (
     tracked.state !== AttemptState.Accepted ||
-    !inputs?.needsProtection ||
+    !inputs.needsProtection ||
     terms.position.market !== inputs.config.market ||
     terms.sellToken !== inputs.config.collateralToken ||
     terms.buyToken !== inputs.config.debtToken

@@ -42,7 +42,7 @@
     "inputs": [],
     "outputs": [
       {
-        "name": "ids",
+        "name": "",
         "type": "bytes32[]",
         "internalType": "bytes32[]"
       }

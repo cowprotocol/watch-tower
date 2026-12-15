@@ -9,7 +9,7 @@ import {
 } from "../../types";
 import { getLogger } from "../../utils";
 import { orderBookTime, retryAfterEpoch } from "../orderbook/recovery";
-import { type AaveQuoteInputs, aavePairId, readAavePairs } from "./market";
+import { aavePairId, readAavePairs } from "./market";
 import { retry, retryAt, stop, submitOrder } from "./orderAttempt";
 import { AaveInputError, AaveInputIssue, aaveErrorReason } from "./outcome";
 import { prepareAaveOrder } from "./preview";
@@ -33,6 +33,7 @@ const pairIssues = new Set([
 
 /** The Protector address, registered conditional order and block supplied by the chain poller. */
 type Poll = Omit<TrackingContext, "readInputs" | "deadline">;
+type Pairs = Awaited<ReturnType<typeof readAavePairs>>;
 
 /** Checks a saved repayment or prepares a new one and returns when to poll again. Dry runs only preview new repayments. */
 export async function pollAaveProtection(
@@ -57,18 +58,19 @@ export async function pollAaveProtection(
       owner,
       context.provider
     );
-    const deployment = context.aaveDeployments?.[owner.toLowerCase()];
-    const readPairs = (savedPair?: string) =>
-      readAavePairs(protector, blockNumber, deployment, deadline, savedPair);
-
-    // A live order can become eligible again after an edit. Only inspect its own pair until it closes.
-    const attempt = !context.dryRun && rule.aave?.attempt;
-    if (!attempt)
-      return await quoteAndSubmit({ ...poll, deadline }, protector, readPairs);
-
     const registration = rule.tx;
-    const { position, sellToken, buyToken } = attempt.terms;
-    const pairId =
+    const deployment = context.aaveDeployments?.[owner.toLowerCase()];
+    const readPairs = (id?: string) =>
+      readAavePairs(protector, blockNumber, deployment, deadline, id);
+
+    // Tracking a saved order can resend it. Dry runs skip tracking and only preview a new repayment.
+    const tracked = !context.dryRun && rule.aave?.attempt;
+    const current = { ...poll, deadline };
+    if (!tracked) return await quoteAndSubmit(current, protector, readPairs);
+
+    // A removed pair can become eligible again. Recheck its signed identity even after an edit.
+    const { position, sellToken, buyToken } = tracked.terms;
+    const id =
       position.version === AaveVersion.V4
         ? aavePairId(
             position.market,
@@ -76,25 +78,16 @@ export async function pollAaveProtection(
             position.debtReserveId
           )
         : aavePairId(position.market, sellToken, buyToken);
-    let snapshot: Promise<AaveQuoteInputs | undefined> | undefined;
-
-    /** A removed pair cannot be resent, even if a different pair uses the same tokens. */
-    async function readSavedPair() {
-      const pairs = await readPairs(pairId);
+    const pairs = await readPairs(id);
+    const readInputs = async () => {
       const inputs = await aaveRpc(deadline, "Saved Aave pair", () =>
-        pairs.read(pairId)
+        pairs.read(id)
       );
-      if (!rule.aave?.attempt || rule.tx !== registration) return;
-      return inputs.config.market === constants.AddressZero
-        ? undefined
-        : inputs;
-    }
-
-    return await trackOrder({
-      ...poll,
-      deadline,
-      readInputs: () => (snapshot ??= readSavedPair()),
-    });
+      if (!rule.aave?.attempt || rule.tx !== registration)
+        throw new AaveInputError(AaveInputIssue.ReservePairChanged);
+      return inputs;
+    };
+    return await trackOrder({ ...current, readInputs });
   } catch (error) {
     const cooldown = retryAfterEpoch(
       error,
@@ -114,13 +107,12 @@ export async function selectAaveRepayment(
   api: Parameters<typeof quoteAaveProtection>[0],
   owner: string,
   validTo: number,
-  { pairIds, read }: Awaited<ReturnType<typeof readAavePairs>>,
+  { pairIds, read }: Pairs,
   deadline: number
 ) {
   let checked = 0;
   const unavailable = (reason: string, inactive = false) => ({
     ok: false as const,
-    checked,
     reason,
     inactive,
   });
@@ -161,14 +153,7 @@ export async function selectAaveRepayment(
         budget
       );
       if (quote.ok)
-        return {
-          ok: true as const,
-          inputs,
-          limits,
-          quote,
-          checked,
-          previousFailure: reason || undefined,
-        };
+        return { ok: true as const, inputs, limits, quote, checked };
       reason = quote.reason;
     } catch (error) {
       if (!(error instanceof AaveInputError && pairIssues.has(error.issue)))
@@ -187,7 +172,7 @@ export async function selectAaveRepayment(
 async function quoteAndSubmit(
   poll: Poll & { deadline: number },
   protector: AavePositionProtector,
-  readPairs: () => ReturnType<typeof readAavePairs>
+  readPairs: () => Promise<Pairs>
 ) {
   const { context, owner, rule, blockNumber, blockTimestamp, deadline } = poll;
   const registration = rule.tx;
@@ -200,11 +185,8 @@ async function quoteAndSubmit(
   );
   if (!selected.ok)
     return selected.inactive ? stop(selected.reason) : retry(selected.reason);
-  const {
-    inputs: { config, portfolio },
-    limits,
-    quote,
-  } = selected;
+  const { inputs, limits, quote } = selected;
+  const { config, portfolio } = inputs;
 
   const prepared = await prepareAaveOrder(
     context.contract,
@@ -243,9 +225,8 @@ async function quoteAndSubmit(
     {
       uid,
       protector: owner,
-      pairId: selected.inputs.pairId,
+      pairId: inputs.pairId,
       pairsChecked: selected.checked,
-      previousFailure: selected.previousFailure,
       targetHealthFactor: String(config.targetHF),
       projectedHealthFactor: String(quote.projectedHealthFactor),
       estimatedCollateralDebit: String(quote.estimatedCollateralDebit),

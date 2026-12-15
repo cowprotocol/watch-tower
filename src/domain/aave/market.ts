@@ -8,12 +8,7 @@ import {
 import { BPS, ceilDiv, min } from "./math";
 import { AaveInputError, AaveInputIssue } from "./outcome";
 import { AAVE_REQUEST_TIMEOUT_MS } from "./request";
-import {
-  cached,
-  checkDeadline,
-  readV4Portfolio,
-  reserveBatches,
-} from "./portfolio";
+import { checkDeadline, readV4Portfolio, reserveBatches } from "./portfolio";
 import { AaveVersion } from "./types";
 
 // V3 packs the reserve's status and permissions into one integer.
@@ -114,95 +109,45 @@ async function poolLiquidity(
   return min(available, supply.toBigInt());
 }
 
+/** Share the same promise for a reserve or pair during this poll. */
+function cached<T>(read: (key: string) => Promise<T>) {
+  const cache = new Map<string, Promise<T>>();
+  return (key: string) => {
+    const result = cache.get(key) ?? read(key);
+    cache.set(key, result);
+    return result;
+  };
+}
+
 /** Reuse Pool reads even when the flash lender and the borrower's market are the same. */
 function poolReads(pool: AaveV3Pool, blockTag: number, deadline: number) {
-  const flags = cached(async (asset: string) =>
+  const flags = cached(async (asset) =>
     (await pool.getConfiguration(asset, { blockTag })).data.toBigInt()
   );
-  const liquidity = cached((asset: string) =>
+  const liquidity = cached((asset) =>
     poolLiquidity(pool, asset, blockTag, deadline)
   );
-  return { pool, flags, liquidity };
+  return { pool, flags, liquidity, blockTag, deadline };
 }
 
 /** If any collateral has zero LTV, Aave only lets the borrower move that collateral while debt remains. */
 async function zeroLtvCollateral(
-  { pool, flags }: ReturnType<typeof poolReads>,
-  borrower: string,
-  blockTag: number,
-  deadline: number
+  { pool, flags, blockTag, deadline }: ReturnType<typeof poolReads>,
+  borrower: string
 ) {
   const { data } = await pool.getUserConfiguration(borrower, { blockTag });
   // Each reserve uses two bits. The high bit marks collateral.
   const ids: number[] = [];
+  const zeroLtv = new Set<string>();
   for (let bits = data.toBigInt(), id = 0; bits; bits >>= 2n, id++)
     if (bits & 2n) ids.push(id);
-  if (ids.length < 2) return new Set<string>();
-  const zeroLtv = new Set<string>();
+  if (ids.length < 2) return zeroLtv;
   await reserveBatches(ids, deadline, async (id) => {
     const token = await pool.getReserveAddressById(id, { blockTag });
     checkDeadline(deadline);
     if (((await flags(token)) & 0xffffn) === 0n) zeroLtv.add(token);
   });
   return zeroLtv;
-}
-
-/** Recover adjusted collateral from the Pool's health factor. Its average threshold loses precision. */
-async function readV3Portfolio(
-  market: ReturnType<typeof poolReads>,
-  borrower: string,
-  blockTag: number,
-  deadline: number
-) {
-  const { pool, liquidity } = market;
-  const [{ totalDebtBase, healthFactor }, zeroLtv] = await Promise.all([
-    pool.getUserAccountData(borrower, { blockTag }),
-    zeroLtvCollateral(market, borrower, blockTag, deadline),
-  ]);
-  const debt = totalDebtBase.toBigInt();
-  // V3 rounds the WAD division half up, then floors the division by 10,000. Invert both for a lower bound.
-  const numerator = healthFactor.toBigInt() * debt * BPS - debt / 2n;
-  const weighted = numerator > 0n ? ceilDiv(numerator, 10n ** 18n) : 0n;
-  const debtIndex = cached((token: string) =>
-    pool.getReserveNormalizedVariableDebt(token, { blockTag })
-  );
-
-  return async (inputs: ProtectorInputs) => {
-    const {
-      position,
-      config: { collateralToken, debtToken },
-    } = inputs;
-    const collateral =
-      (position.collateralBalance.toBigInt() *
-        inputs.collateralOraclePrice.toBigInt()) /
-      10n ** BigInt(inputs.collateralDecimals);
-    const selectedDebt = ceilDiv(
-      position.debt.toBigInt() * inputs.debtOraclePrice.toBigInt(),
-      10n ** BigInt(inputs.debtDecimals)
-    );
-    if (debt < selectedDebt || !healthFactor.eq(position.healthFactor))
-      throw new AaveInputError(AaveInputIssue.ReservePairChanged);
-    const other = weighted - collateral * BigInt(position.collateralFactorBps);
-    checkDeadline(deadline);
-    // A fixed BUY cannot guarantee that it clears interest accrued before settlement.
-    // While any zero-LTV collateral is enabled, only count withdrawals of those assets.
-    const canWithdraw = zeroLtv.size === 0 || zeroLtv.has(collateralToken);
-    const [collateralLiquidity, index] = await Promise.all([
-      canWithdraw ? liquidity(collateralToken) : 0n,
-      debtIndex(debtToken),
-    ]);
-    if (index.isZero())
-      throw new AaveInputError(AaveInputIssue.InvalidDebtIndex);
-    return {
-      collateralLiquidity,
-      // V3 can leave one scaled unit of debt unpaid. The index converts it to debt token base units.
-      debtRoundingBuffer: ceilDiv(index.toBigInt(), RAY),
-      v3Totals: {
-        otherAdjustedCollateral: other > 0n ? other / BPS : 0n,
-        otherDebt: debt - selectedDebt,
-      },
-    };
-  };
 }
 
 /** Returns the configured Aave version (3 or 4) after checking the Protector's deployed code against the expected hash. */
@@ -234,50 +179,113 @@ async function readMarket(
   const version = await verifiedVersion(protector, blockTag, deployment);
   checkDeadline(deadline);
   const borrower = await protector.borrower({ blockTag });
-  const { provider } = protector;
+
   const { market } = first.config;
   const pool = (address: string) =>
     poolReads(
-      AaveV3Pool__factory.connect(address, provider),
+      AaveV3Pool__factory.connect(address, protector.provider),
       blockTag,
       deadline
     );
   const lender = pool(first.flashLender);
   checkDeadline(deadline);
-  const limits =
-    version === AaveVersion.V4
-      ? await readV4Portfolio(protector, market, borrower, blockTag, deadline)
-      : await readV3Portfolio(
-          market === first.flashLender ? lender : pool(market),
-          borrower,
-          blockTag,
-          deadline
-        );
+  const shared = { borrower, lender, market, deadline };
+  if (version === AaveVersion.V4) {
+    const portfolio = await readV4Portfolio(
+      protector,
+      first.config,
+      borrower,
+      blockTag,
+      deadline
+    );
+    return { ...shared, version, portfolio } as const;
+  }
 
-  return async (inputs: ProtectorInputs) => {
-    const { config } = inputs;
-    if (market !== config.market || first.flashLender !== inputs.flashLender)
-      throw new AaveInputError(AaveInputIssue.ReservePairChanged);
-    checkDeadline(deadline);
-    const flags = await lender.flags(config.debtToken);
-    const enabled =
-      flags & ACTIVE && !(flags & PAUSED) && flags & FLASH_LOANS_ENABLED;
-    checkDeadline(deadline);
-    const [flashLiquidity, result] = await Promise.all([
-      enabled ? lender.liquidity(config.debtToken) : 0n,
-      limits(inputs),
+  // The Pool's average threshold loses precision. Recover adjusted collateral from the health factor.
+  const source = market === first.flashLender ? lender : pool(market);
+  const { pool: v3, liquidity } = source;
+  const [{ totalDebtBase, healthFactor }, zeroLtv] = await Promise.all([
+    v3.getUserAccountData(borrower, { blockTag }),
+    zeroLtvCollateral(source, borrower),
+  ]);
+  const debt = totalDebtBase.toBigInt();
+  // V3 rounds the WAD division half up, then floors the division by 10,000. Invert both for a lower bound.
+  const numerator = healthFactor.toBigInt() * debt * BPS - debt / 2n;
+  const weighted = numerator > 0n ? ceilDiv(numerator, 10n ** 18n) : 0n;
+  const index = cached((token) =>
+    v3.getReserveNormalizedVariableDebt(token, { blockTag })
+  );
+  const account = { debt, weighted, zeroLtv, healthFactor, liquidity, index };
+  return { ...shared, version, account } as const;
+}
+
+/** Apply the selected pair to the same verified market and lender throughout a poll. */
+async function readLimits(
+  inputs: AaveQuoteInputs,
+  shared: Awaited<ReturnType<typeof readMarket>>
+): Promise<AaveQuoteInputs> {
+  const { version, borrower, lender, deadline } = shared;
+  const { collateralToken, debtToken, market } = inputs.config;
+  if (market !== shared.market || inputs.flashLender !== lender.pool.address)
+    throw new AaveInputError(AaveInputIssue.ReservePairChanged);
+  checkDeadline(deadline);
+  const flags = await lender.flags(debtToken);
+  checkDeadline(deadline);
+  const enabled =
+    flags & ACTIVE && !(flags & PAUSED) && flags & FLASH_LOANS_ENABLED;
+  const flash = () => (enabled ? lender.liquidity(debtToken) : 0n);
+
+  if (version === AaveVersion.V4) {
+    // V4 counts collateral and debt across the whole account.
+    const [flashLiquidity, { portfolio, ...limits }] = await Promise.all([
+      flash(),
+      shared.portfolio(inputs.config),
     ]);
-    const { collateralLiquidity, debtRoundingBuffer, ...balances } = result;
     return {
-      ...balances,
-      limits: {
-        version,
-        borrower,
-        flashLiquidity,
-        collateralLiquidity,
-        debtRoundingBuffer,
-      },
+      ...inputs,
+      limits: { version, borrower, flashLiquidity, ...limits },
+      portfolio,
     };
+  }
+
+  const { position } = inputs;
+  const { weighted, debt, zeroLtv, healthFactor, liquidity } = shared.account;
+  const collateral =
+    (position.collateralBalance.toBigInt() *
+      inputs.collateralOraclePrice.toBigInt()) /
+    10n ** BigInt(inputs.collateralDecimals);
+  const selectedDebt = ceilDiv(
+    position.debt.toBigInt() * inputs.debtOraclePrice.toBigInt(),
+    10n ** BigInt(inputs.debtDecimals)
+  );
+  if (debt < selectedDebt || !healthFactor.eq(position.healthFactor))
+    throw new AaveInputError(AaveInputIssue.ReservePairChanged);
+  const other = weighted - collateral * BigInt(position.collateralFactorBps);
+  // A fixed BUY cannot guarantee that it clears interest accrued before settlement.
+  // While any zero-LTV collateral is enabled, only count withdrawals of those assets.
+  const canWithdraw = zeroLtv.size === 0 || zeroLtv.has(collateralToken);
+  const [flashLiquidity, collateralLiquidity, index] = await Promise.all([
+    flash(),
+    canWithdraw ? liquidity(collateralToken) : 0n,
+    shared.account.index(debtToken),
+  ]);
+  if (index.isZero()) throw new AaveInputError(AaveInputIssue.InvalidDebtIndex);
+
+  // V3 can leave one scaled unit of debt unpaid. The index converts it to debt token base units.
+  const debtRoundingBuffer = ceilDiv(index.toBigInt(), RAY);
+  return {
+    ...inputs,
+    v3Totals: {
+      otherAdjustedCollateral: other > 0n ? other / BPS : 0n,
+      otherDebt: debt - selectedDebt,
+    },
+    limits: {
+      version,
+      borrower,
+      flashLiquidity,
+      collateralLiquidity,
+      debtRoundingBuffer,
+    },
   };
 }
 
@@ -305,8 +313,7 @@ export async function readAavePairs(
     if (!needsQuote(inputs)) return { ...inputs, pairId };
     checkDeadline(deadline);
     market ??= readMarket(protector, inputs, blockTag, deployment, deadline);
-    const limits = await market;
-    return { ...inputs, pairId, ...(await limits(inputs)) };
+    return readLimits({ ...inputs, pairId }, await market);
   });
   return { pairIds, read };
 }

@@ -19,13 +19,9 @@ If running your own watch-tower instance, you will need the following:
 
 ### Aave protection
 
-The borrower lists the collateral and debt pairs they approve for one Pool or Spoke. Watchtower checks each pair in that order at the same block. It uses the whole account to price one repayment that reaches the target health factor. It never combines pairs.
+At the trigger health factor, Watchtower checks approved pairs in borrower order. It prices one repayment against the whole account at one block. Missing allowance or liquidity lets it try the next pair. A failed account read stops the poll. The next poll starts at the first pair.
 
-A missing allowance, an unreachable target or no liquidity lets Watchtower try the next pair. A failed portfolio read, an inconsistent reply or a service outage stops the poll. Each quote gets a share of the time left for the remaining pairs and signature checks. A slow quote can time out. If the poll runs out of time, the next poll starts at the first pair again. Very large lists can still exceed the deadline.
-
-On V3, if any enabled collateral has a loan-to-value ratio of zero, Watchtower only considers selling those assets. Aave restricts other withdrawals while debt remains. Interest can leave a balance even if a quote covers the full debt at the current block.
-
-Use the [SC-612 contracts](https://github.com/cowprotocol/composable-cow/tree/igor/sc-612-aave-protection-pairs) with `pairIds()` and `quoteInputs(bytes32)`. Wait for earlier deployments' orders to close before switching handler and Protector addresses. The signed app data binds the market and the selected token addresses or reserve IDs. A removed pair cannot be resent. An outstanding order still blocks its replacement until it closes or expires, even after a restart.
+Use Protectors with `pairIds()` and `quoteInputs(bytes32)`. Wait for outstanding orders to close before switching deployments. Only one order can be live per borrower and market, even after an edit or restart.
 
 #### Enable Aave polling on one chain
 
@@ -38,8 +34,6 @@ Watchtower first checks whether it already submitted a repayment for this condit
 The handler decides whether a repayment can trade in parts. After a restart, Watchtower checks the saved order ID for fills. If a partial fill raises the health factor above the trigger, the remainder can trade if protection triggers again before expiry.
 
 `aavePollingConcurrency` sets the maximum number of owners Watchtower can poll together. It defaults to one. Only owners whose orders all use the Aave handler can run together. Watchtower checks each owner's orders in sequence.
-
-After `yarn build`, run `node test/benchmarkAave.cjs` to measure local dry runs with one and 32 pairs. For comparison, run the same script by absolute path from a built checkout of Watchtower #245. It models multiple pairs there as consecutive single-pair polls. The [fork instructions](https://github.com/cowprotocol/composable-cow/tree/igor/sc-612-aave-protection-pairs#test-both-versions-with-watchtower) cover signed settlement on both markets.
 
 ### Docker
 

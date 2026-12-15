@@ -19,11 +19,8 @@ type PricedRepayment = Extract<
 const quoteType = ethers.utils.ParamType.from(quoteAbi);
 
 /** Encodes the pair ID and everything after appCode in the signed JSON document. */
-export function encodeProtectionQuote({
-  order,
-  pairId,
-  appData,
-}: PricedRepayment): string {
+export function encodeProtectionQuote(quote: PricedRepayment): string {
+  const { order, pairId, appData } = quote;
   const suffix = appData.slice(appData.indexOf(",") + 1);
   return ethers.utils.defaultAbiCoder.encode(
     [quoteType, "bytes"],

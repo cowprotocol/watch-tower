@@ -34,15 +34,16 @@ const appDataSdk = new AppDataSdk();
 function unavailablePair(error: unknown) {
   if (error instanceof TimeoutError)
     return quoteFailure(QuoteError.QUOTE_UNAVAILABLE, error.message);
-  if (error instanceof OrderBookApiError) {
+  if (
+    error instanceof OrderBookApiError &&
+    [400, 404].includes(error.response.status)
+  ) {
     const type = (error.body as PriceEstimationError | undefined)?.errorType;
-    const { NO_LIQUIDITY, UNSUPPORTED_TOKEN, QUOTE_NOT_VERIFIED } =
-      PriceEstimationError.errorType;
+    const errors = PriceEstimationError.errorType;
     if (
-      [400, 404].includes(error.response.status) &&
-      (type === NO_LIQUIDITY ||
-        type === UNSUPPORTED_TOKEN ||
-        type === QUOTE_NOT_VERIFIED)
+      type === errors.NO_LIQUIDITY ||
+      type === errors.UNSUPPORTED_TOKEN ||
+      type === errors.QUOTE_NOT_VERIFIED
     )
       return quoteFailure(QuoteError.QUOTE_UNAVAILABLE, type);
   }
@@ -84,13 +85,16 @@ export async function quoteAaveProtection(
     ? deadline - Math.floor(budgetMs / SELL_FALLBACK_BUDGET_DIVISOR)
     : deadline;
 
-  const buyResult = await priceBuyWithOneResize(
+  const buyQuote = priceBuyWithOneResize(
     request,
     sizing,
     principal,
     buyDeadline
   ).catch(unavailablePair);
-  if (!inputs.portfolio || buyResult.ok) return buyResult;
+  if (!inputs.portfolio) return buyQuote;
+
+  const buyResult = await buyQuote;
+  if (buyResult.ok) return buyResult;
 
   // The SELL quote tells us how many debt tokens the available collateral would buy. We use that rate for the original loan amount.
   const buy = loanRepayment(principal, inputs.flashLoanFeeBps.toBigInt());

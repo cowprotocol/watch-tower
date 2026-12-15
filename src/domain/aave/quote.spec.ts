@@ -7,12 +7,10 @@ import {
 } from "@cowprotocol/sdk-order-book";
 import { ethers } from "ethers";
 
-import { TimeoutError } from "../../utils/timeout";
 import { apiError } from "../orderbook/fixtures/error";
-import { buyBook, decodeProtectionQuote, response } from "./fixtures/orderbook";
+import { buyBook, response } from "./fixtures/orderbook";
 import { decodedQuoteInputs } from "./fixtures/quoteInputs";
-import { type AaveQuoteInputs } from "./market";
-import { encodeProtectionQuote } from "./preview";
+import { type AaveQuoteInputs, aavePairId } from "./market";
 import { quoteAaveProtection } from "./quote";
 import { QuoteError } from "./outcome";
 import { AaveVersion } from "./types";
@@ -64,8 +62,8 @@ function portfolio(overrides: InputOverrides = {}, otherDebt = 0n) {
     v3Totals: undefined,
     limits: { ...base.limits, version: AaveVersion.V4, debtRoundingBuffer: 1n },
     portfolio: {
-      collateralReserveId: base.config.collateralReserveId.toString(),
-      debtReserveId: base.config.debtReserveId.toString(),
+      collateralReserveId: "0",
+      debtReserveId: "7",
       otherAdjustedCollateral: 0n,
       otherDebt,
     },
@@ -153,15 +151,11 @@ it("prices an eligible V4 portfolio from its live collateral and debt", async ()
   const result = await quote(api, inputs);
   if (!result.ok) throw Error(result.reason);
   expect(api.getQuote.mock.calls.map(([r]) => r.kind)).toEqual([OrderKind.BUY]);
+  expect(result.appData).toContain(aavePairId(market, 0, 7));
   checkTarget(result, inputs);
 });
 
-it.each([
-  "unavailable",
-  "timeout",
-  "outside tolerance",
-  "exaggerated SELL",
-] as const)(
+it.each(["unavailable", "outside tolerance", "exaggerated SELL"] as const)(
   "uses a V4 SELL estimate to price a BUY when the market is %s",
   async (scenario) => {
     const inputs = portfolio();
@@ -171,7 +165,6 @@ it.each([
     const api = {
       getQuote: jest.fn(async (request: OrderQuoteRequest) => {
         if ("buyAmountAfterFee" in request) {
-          if (scenario === "timeout") throw new TimeoutError("BUY", 1);
           if (scenario !== "outside tolerance")
             throw apiError(404, "NoLiquidity");
           // One wei buys a millionth of a USDC here, far more than V4 allows at the oracle price.
@@ -407,30 +400,4 @@ it.each([
   await expect(quote(buyBook(undefined, overrides))).rejects.toThrow(
     "inconsistent flash-loan quote"
   );
-});
-
-it("binds the signed quote to the V4 reserve IDs even if both tokens match", async () => {
-  const api = buyBook();
-  const orders = await Promise.all(
-    [7, 8].map(async (debtReserveId) => {
-      const result = await quote(api, portfolio({ config: { debtReserveId } }));
-      if (!result.ok) throw Error(result.reason);
-      const decoded = decodeProtectionQuote(encodeProtectionQuote(result));
-      expect({
-        ...decoded,
-        sellAmount: decoded.sellAmount.toString(),
-        buyAmount: decoded.buyAmount.toString(),
-      }).toEqual({
-        sellToken: collateral,
-        buyToken: debt,
-        sellAmount: result.order.sellAmount,
-        buyAmount: result.order.buyAmount,
-        pairId: result.pairId,
-        appData: result.order.appData,
-        validTo: expiry,
-      });
-      return decoded.appData;
-    })
-  );
-  expect(orders[0]).not.toBe(orders[1]);
 });
