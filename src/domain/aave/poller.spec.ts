@@ -12,7 +12,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { ChainContext, DBService } from "../../services";
+import { ChainContext, type DBService } from "../../services";
 import { ComposableCoW__factory, Registry } from "../../types";
 import { GPV2SETTLEMENT, initLogging } from "../../utils";
 import { processNewOrderEvent } from "../events";
@@ -465,3 +465,14 @@ it.each([false, true])(
     expect(visits).toEqual([protector, b, "second", c, ...middle, d]);
   }
 );
+
+it("polls once when Aave is enabled and the registry is already up to date", async () => {
+  const f = await fixture();
+  const latest = { number: 100, timestamp: now, hash: id("block") };
+  f.context.registry.lastProcessedBlock = latest;
+  jest
+    .spyOn(f.context.provider, "getBlock")
+    .mockResolvedValue(latest as ethers.providers.Block);
+  await ChainContext.prototype.warmUp.call(f.context, true);
+  expect(f.sendOrder).toHaveBeenCalledTimes(1);
+});

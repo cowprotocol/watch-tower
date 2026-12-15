@@ -19,6 +19,23 @@ export interface Config {
     processEveryNumBlocks?: number;
     orderBookApi?: string;
     pageSize?: number;
+    /**
+     * Poll up to this many owners with only Aave rules at once. The default is one. Other owners run alone.
+     */
+    aavePollingConcurrency?: number;
+    /**
+     * Set the handler address for the selected Protectors. Leave it out to disable Aave polling.
+     */
+    aaveProtectionHandler?: string;
+    /**
+     * For each Protector address, give the Aave version and the hash of its runtime bytecode.
+     */
+    aaveDeployments?: {
+      [k: string]: {
+        version: 3 | 4;
+        codeHash: string;
+      };
+    };
     filterPolicy: {
       defaultAction: FilterAction;
       conditionalOrderIds?: {

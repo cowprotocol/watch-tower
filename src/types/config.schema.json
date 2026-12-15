@@ -33,6 +33,44 @@
           "pageSize": {
             "type": "integer"
           },
+          "aavePollingConcurrency": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991,
+            "description": "Poll up to this many owners with only Aave rules at once. The default is one. Other owners run alone."
+          },
+          "aaveProtectionHandler": {
+            "type": "string",
+            "pattern": "^(?!0x0{40}$)0x[0-9a-fA-F]{40}$",
+            "description": "Set the handler address for the selected Protectors. Leave it out to disable Aave polling."
+          },
+          "aaveDeployments": {
+            "type": "object",
+            "description": "For each Protector address, give the Aave version and the hash of its runtime bytecode.",
+            "propertyNames": {
+              "pattern": "^0x[0-9a-fA-F]{40}$"
+            },
+            "additionalProperties": {
+              "type": "object",
+              "required": [
+                "version",
+                "codeHash"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "version": {
+                  "enum": [
+                    3,
+                    4
+                  ]
+                },
+                "codeHash": {
+                  "type": "string",
+                  "pattern": "^0x[0-9a-fA-F]{64}$"
+                }
+              }
+            }
+          },
           "filterPolicy": {
             "type": "object",
             "properties": {
