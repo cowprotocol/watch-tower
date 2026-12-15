@@ -15,18 +15,21 @@ import { aaveErrorReason } from "./outcome";
 import { prepareAaveOrder } from "./preview";
 import { quoteAaveProtection } from "./quote";
 import { aaveRpc, aaveRequestTimeout } from "./request";
-import { recoverOrder, type RecoveryContext } from "./recovery";
+import { trackOrder, type TrackingContext } from "./tracking";
 import { AaveRegistration } from "./registration";
 import { validSignature } from "./savedOrder";
 import { AaveVersion, AttemptState } from "./types";
 
+// A repayment order lasts at most five minutes. It expires sooner if the borrower's protection ends first.
 const AAVE_ORDER_VALIDITY_SECONDS = 300;
-// Don't start a second poll for this rule while the first waits for a reply.
+// Conditional orders already being polled. A new block can arrive before the previous poll finishes.
 const running = new WeakSet<ConditionalOrder>();
 const MS_PER_SECOND = 1_000;
-type Poll = Omit<RecoveryContext, "readInputs" | "deadline">;
 
-/** Check the rule's saved order before asking for another quote. Dry runs only preview orders. */
+/** The Protector address, registered conditional order and block supplied by the chain poller. */
+type Poll = Omit<TrackingContext, "readInputs" | "deadline">;
+
+/** Checks a saved repayment or prepares a new one and returns when to poll again. Dry runs only preview new repayments. */
 export async function pollAaveProtection(
   poll: Poll
 ): Promise<PollResultErrors> {
@@ -37,9 +40,9 @@ export async function pollAaveProtection(
     );
   if (running.has(rule)) return retry("Aave poll already in progress");
 
-  // Leave at least half the watchdog time for other orders and the registry write.
   running.add(rule);
   try {
+    // Requests share one deadline so other orders and the registry write have time to finish.
     const budget = Math.min(
       RPC_TIMEOUT_MS,
       (context.watchdogTimeout * MS_PER_SECOND) / 2
@@ -52,15 +55,17 @@ export async function pollAaveProtection(
     const registration = rule.tx;
     let snapshot: Promise<AaveQuoteInputs> | undefined;
 
-    /** Reuse the same position read throughout this poll. */
+    /** Returns the same position and oracle prices on every call during this poll. */
     const readInputs = () => (snapshot ??= loadInputs());
+
+    /** Reads the position at this block. During a live poll, updates or clears the saved order's market if the registration is unchanged. */
     async function loadInputs() {
       const deployment = context.aaveDeployments?.[owner.toLowerCase()];
       const inputs = await aaveRpc(deadline, "Aave quote inputs", () =>
         readAaveQuoteInputs(protector, blockNumber, deployment, deadline)
       );
 
-      // Ignore the old rule's market if the registration changed during the call.
+      // If the borrower changed the registration during the read, the returned market may already be out of date.
       if (!context.dryRun && rule.aave?.attempt && rule.tx === registration) {
         if (inputs.config.market === constants.AddressZero)
           delete rule.aave.currentMarket;
@@ -69,11 +74,11 @@ export async function pollAaveProtection(
       return inputs;
     }
 
-    // A lost reply can hide a live order. Dry runs must never resend it.
+    // Tracking a saved order can resend it. Dry runs skip tracking and only preview a new repayment.
     const tracked = !context.dryRun && rule.aave?.attempt;
     const current = { ...poll, deadline, readInputs };
     return tracked
-      ? await recoverOrder(current)
+      ? await trackOrder(current)
       : await quoteAndSubmit(current, protector);
   } catch (error) {
     const cooldown = retryAfterEpoch(
@@ -85,20 +90,23 @@ export async function pollAaveProtection(
       ? retry(aaveErrorReason(error))
       : retryAt(cooldown, "Aave quote rate limited");
   } finally {
+    // Once we stop tracking this order, its market no longer blocks another Protector's repayment.
     if (!context.dryRun && rule.aave && !rule.aave.attempt)
       delete rule.aave.currentMarket;
     running.delete(rule);
   }
 }
 
+/** Gets a quote and checks the signed repayment. A live poll submits it only if the registration is unchanged and no other repayment could compete. */
 async function quoteAndSubmit(
-  poll: RecoveryContext,
+  poll: TrackingContext,
   protector: AavePositionProtector
 ) {
   const { context, owner, rule, blockNumber, blockTimestamp, deadline } = poll;
   const registration = rule.tx;
   const inputs = await poll.readInputs();
   const { config, limits, position, portfolio } = inputs;
+  // A zero market address means protection is off. A healthy position still needs another check next block.
   if (config.market === constants.AddressZero)
     return stop("Aave protection is inactive");
   if (!inputs.needsProtection)
@@ -129,6 +137,7 @@ async function quoteAndSubmit(
   );
   if (!prepared.ok) return retry(prepared.reason);
 
+  // The handler decides whether partial fills are allowed. That choice affects the order ID and signature.
   const uid = poll.computeUid(prepared.order);
   const { payload } = prepared;
   const { validTo } = payload;
@@ -161,12 +170,13 @@ async function quoteAndSubmit(
       minimumBuyAmount: payload.buyAmount,
     }
   );
+  // A dry run reports the estimated repayment without saving or submitting the signed order.
   if (context.dryRun) return retryAt(validTo, "Aave dry run prepared an order");
 
-  // Another Protector may have submitted an order while we waited. Check the rule and competing
-  // orders again, then reserve the ID before the next `await`.
+  // The borrower can change the repayment terms without changing the conditional order ID.
   if (rule.tx !== registration)
     return retry("Aave registration changed while pricing");
+  // An `await` between this check and the point where `submitOrder` saves the ID could let two polls submit competing orders.
   if (
     rule.aave?.attempt ||
     hasLiveOrder(
@@ -187,6 +197,7 @@ async function quoteAndSubmit(
     uid,
     validTo,
     payload,
+    // This is the first block to search for trades if Settlement clears the fill total.
     fromBlock: blockNumber,
     terms: {
       ...(payload.partiallyFillable && { partial: true }),
@@ -210,7 +221,7 @@ async function quoteAndSubmit(
   });
 }
 
-/** A live order can still cover the old market. Check both markets. If the current one is unknown, block a second order for this borrower. */
+/** Returns true if another unexpired order for this borrower has a matching original or current market, or its current market is unknown. */
 function hasLiveOrder(
   groups: Iterable<Set<ConditionalOrder>>,
   current: ConditionalOrder,
@@ -227,6 +238,7 @@ function hasLiveOrder(
 
       const origin = attempt.terms.position;
       if (origin.borrower.toLowerCase() !== borrower.toLowerCase()) continue;
+      // If the current market is unknown, any new repayment for this borrower could compete with the unexpired order.
       if (
         !state.currentMarket ||
         origin.market.toLowerCase() === market.toLowerCase() ||

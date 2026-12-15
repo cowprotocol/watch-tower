@@ -11,29 +11,34 @@ import { AAVE_REQUEST_TIMEOUT_MS } from "./request";
 import { portfolioLimits } from "./portfolio";
 import { AaveVersion } from "./types";
 
-// Flag positions in the V3 reserve configuration.
+// V3 packs the reserve's status and permissions into one integer.
 const ACTIVE = 1n << 56n;
 const PAUSED = 1n << 60n;
 const FLASH_LOANS_ENABLED = 1n << 63n;
+// V3 multiplies the variable debt index by 10^27, so an index of 1.0 is stored as 10^27.
 const RAY = 10n ** 27n;
 
-/** Operators supply the Aave version and hash of the deployed code. */
+/** The Aave version and runtime bytecode hash the operator expects at this Protector address. */
 export type AaveDeployment = { version: AaveVersion; codeHash: string };
 
+/** The borrower's protection terms, balances, prices and flash loan details returned by the Protector. */
 type ProtectorInputs = Awaited<
   ReturnType<AavePositionProtector["quoteInputs"]>
 >;
 
-/** A healthy position needs no liquidity checks. On V4, other reserves also affect the health factor. */
+/** The Protector's reply with optional market limits and V4 balances for pricing a repayment. */
 export type AaveQuoteInputs = ProtectorInputs & {
   limits?: {
     version: AaveVersion;
     borrower: string;
+    /** Maximum flash loan in debt token base units. */
     flashLiquidity: bigint;
+    /** Maximum withdrawal in collateral token base units. */
     collateralLiquidity: bigint;
-    /** Rounding can leave up to this much debt in base units. */
+    /** Extra debt that can remain when a partial repayment rounds down, in debt token base units. */
     debtRoundingBuffer: bigint;
   };
+  /** The selected V4 reserve IDs and the value of the other balances in the oracle's currency. */
   portfolio?: {
     otherAdjustedCollateral: bigint;
     otherDebt: bigint;
@@ -42,7 +47,7 @@ export type AaveQuoteInputs = ProtectorInputs & {
   };
 };
 
-/** Skip the extra price and liquidity checks unless the position needs protection and has collateral. */
+/** Returns true when protection has triggered, a market is configured and the borrower has collateral to sell. */
 export function needsQuote({
   needsProtection,
   config,
@@ -55,60 +60,45 @@ export function needsQuote({
   );
 }
 
-enum LiquidityUse {
-  FlashLoan,
-  Withdrawal,
-}
-
-/** Return the available amount in base units of the underlying token. */
+/** Returns the smallest of the V3 reserve's cash, virtual balance and aToken supply, in token base units. */
 async function poolLiquidity(
   pool: AaveV3Pool,
   asset: string,
-  blockTag: number,
-  purpose: LiquidityUse
+  blockTag: number
 ) {
   const at = { blockTag };
-  const isFlashLoan = purpose === LiquidityUse.FlashLoan;
-
-  // A frozen V3 reserve can still lend if it's active, unpaused and allows flash loans.
-  if (isFlashLoan) {
-    const { data } = await pool.getConfiguration(asset, at);
-    const flags = data.toBigInt();
-    if (!(flags & ACTIVE) || flags & PAUSED || !(flags & FLASH_LOANS_ENABLED))
-      return 0n;
-  }
-
-  const aToken = await pool.getReserveAToken(asset, at);
+  const aTokenAddress = await pool.getReserveAToken(asset, at);
+  const aToken = new Contract(aTokenAddress, erc20Abi, pool.provider);
   const underlying = new Contract(asset, erc20Abi, pool.provider);
 
-  // Use the lower of the cash and virtual balances. For flash loans, also cap the amount at the
-  // aToken supply.
-  const [cash, virtualBalance, supply]: [
-    BigNumber,
-    BigNumber,
-    BigNumber | undefined
-  ] = await Promise.all([
-    underlying.balanceOf(aToken, at),
+  const [cash, virtualBalance, supply]: BigNumber[] = await Promise.all([
+    underlying.balanceOf(aTokenAddress, at),
     pool.getVirtualUnderlyingBalance(asset, at),
-    isFlashLoan
-      ? new Contract(aToken, erc20Abi, pool.provider).totalSupply(at)
-      : undefined,
+    aToken.totalSupply(at),
   ]);
   const available = min(cash.toBigInt(), virtualBalance.toBigInt());
-  return supply === undefined ? available : min(available, supply.toBigInt());
+  return min(available, supply.toBigInt());
 }
 
-/** Read debt and collateral at the same block so a repayment between calls can't mix old and new balances. */
-export async function readAaveQuoteInputs(
+/** Returns the available flash loan amount, or zero if the reserve is inactive, paused or blocks flash loans. */
+async function flashLoanLiquidity(
+  pool: AaveV3Pool,
+  debtToken: string,
+  blockTag: number
+) {
+  const { data } = await pool.getConfiguration(debtToken, { blockTag });
+  const flags = data.toBigInt();
+  if (!(flags & ACTIVE) || flags & PAUSED || !(flags & FLASH_LOANS_ENABLED))
+    return 0n;
+  return poolLiquidity(pool, debtToken, blockTag);
+}
+
+/** Returns the configured Aave version (3 or 4) after checking the Protector's deployed code against the expected hash. */
+async function verifiedVersion(
   protector: AavePositionProtector,
   blockTag: number,
-  deployment?: AaveDeployment,
-  deadline = Date.now() + AAVE_REQUEST_TIMEOUT_MS
-): Promise<AaveQuoteInputs> {
-  const inputs = await protector.quoteInputs({ blockTag });
-  if (!needsQuote(inputs)) return inputs;
-
-  // Require V3 or V4 and check that the deployed code matches the configured hash.
+  deployment?: AaveDeployment
+) {
   if (
     !deployment ||
     (deployment.version !== AaveVersion.V3 &&
@@ -118,23 +108,30 @@ export async function readAaveQuoteInputs(
   const code = await protector.provider.getCode(protector.address, blockTag);
   if (code === "0x" || ethers.utils.keccak256(code) !== deployment.codeHash)
     throw new AaveInputError(AaveInputIssue.CodeMismatch);
+  return deployment.version;
+}
 
-  const { version } = deployment;
-  const at = { blockTag };
+/** Reads the borrower's position. If a quote is needed, it reads the market limits at the same block. */
+export async function readAaveQuoteInputs(
+  protector: AavePositionProtector,
+  blockTag: number,
+  deployment?: AaveDeployment,
+  deadline = Date.now() + AAVE_REQUEST_TIMEOUT_MS
+): Promise<AaveQuoteInputs> {
+  const inputs = await protector.quoteInputs({ blockTag });
+  if (!needsQuote(inputs)) return inputs;
+
+  // Verify the Protector before using the market addresses it returned.
+  const version = await verifiedVersion(protector, blockTag, deployment);
+  const borrower = await protector.borrower({ blockTag });
   const { provider } = protector;
   const { collateralToken, debtToken, market } = inputs.config;
-  const borrower = await protector.borrower(at);
-
-  // Even V4 positions get their flash loan from a V3 Pool.
+  // V3 and V4 both use a V3 Pool for the flash loan.
   const lender = AaveV3Pool__factory.connect(inputs.flashLender, provider);
-  const flashLiquidity = await poolLiquidity(
-    lender,
-    debtToken,
-    blockTag,
-    LiquidityUse.FlashLoan
-  );
-  const common = { borrower, version, flashLiquidity };
+  const flashLiquidity = await flashLoanLiquidity(lender, debtToken, blockTag);
+
   if (version === AaveVersion.V4) {
+    // V4 counts collateral and debt across the whole account.
     const { portfolio, ...limits } = await portfolioLimits(
       protector,
       inputs.config,
@@ -142,22 +139,31 @@ export async function readAaveQuoteInputs(
       blockTag,
       deadline
     );
-    return { ...inputs, limits: { ...common, ...limits }, portfolio };
+    return {
+      ...inputs,
+      limits: { version, borrower, flashLiquidity, ...limits },
+      portfolio,
+    };
   }
 
-  // Use the borrower's Pool for withdrawals and the debt index. The flash loan may come from
-  // another Pool.
+  // The borrower's V3 Pool sets the withdrawal limit and debt index. A different Pool may provide the flash loan.
   const pool = AaveV3Pool__factory.connect(market, provider);
   const [collateralLiquidity, index] = await Promise.all([
-    poolLiquidity(pool, collateralToken, blockTag, LiquidityUse.Withdrawal),
-    pool.getReserveNormalizedVariableDebt(debtToken, at),
+    poolLiquidity(pool, collateralToken, blockTag),
+    pool.getReserveNormalizedVariableDebt(debtToken, { blockTag }),
   ]);
   if (index.isZero()) throw new AaveInputError(AaveInputIssue.InvalidDebtIndex);
 
-  // Allow for up to one scaled unit of unpaid debt after rounding.
+  // V3 can leave one scaled unit of debt unpaid. The index converts it to debt token base units.
   const debtRoundingBuffer = ceilDiv(index.toBigInt(), RAY);
   return {
     ...inputs,
-    limits: { ...common, collateralLiquidity, debtRoundingBuffer },
+    limits: {
+      version,
+      borrower,
+      flashLiquidity,
+      collateralLiquidity,
+      debtRoundingBuffer,
+    },
   };
 }

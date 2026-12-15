@@ -37,16 +37,16 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 9007199254740991,
-            "description": "Poll up to this many owners with only Aave rules at once. The default is one. Other owners run alone."
+            "description": "Maximum number of owners Watchtower can poll together. Defaults to one. Only owners whose orders all use the Aave handler can run together."
           },
           "aaveProtectionHandler": {
             "type": "string",
             "pattern": "^(?!0x0{40}$)0x[0-9a-fA-F]{40}$",
-            "description": "Set the handler address for the selected Protectors. Leave it out to disable Aave polling."
+            "description": "Address of the contract that builds Aave repayment orders on this chain. Without it, Aave polling stays off."
           },
           "aaveDeployments": {
             "type": "object",
-            "description": "For each Protector address, give the Aave version and the hash of its runtime bytecode.",
+            "description": "Each Protector address maps to its Aave version and the expected Keccak-256 hash of its runtime bytecode.",
             "propertyNames": {
               "pattern": "^0x[0-9a-fA-F]{40}$"
             },

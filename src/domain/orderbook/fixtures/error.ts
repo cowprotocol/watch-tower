@@ -1,4 +1,5 @@
 import { OrderBookApiError } from "@cowprotocol/sdk-order-book";
+/** Creates an Orderbook API error with an HTTP status and optional error type and Retry-After header. */
 export function apiError(
   status: number,
   errorType?: string,

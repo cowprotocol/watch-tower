@@ -23,6 +23,7 @@ import { AaveVersion, AttemptState } from "./types";
 
 initLogging({ logLevel: "ERROR" });
 const { defaultAbiCoder, hexZeroPad, id, parseEther } = ethers.utils;
+/** Returns the number as a 20-byte test address. */
 const address = (n: number) => hexZeroPad(ethers.utils.hexlify(n), 20);
 const [composableCow, protector, handler, pool, sellToken, buyToken, borrower] =
   [1, 2, 3, 4, 5, 6, 7].map(address);
@@ -50,6 +51,7 @@ afterEach(async () => {
   await rm(directory, { recursive: true, force: true });
 });
 
+/** Sets up one registered Protector, a LevelDB registry and mock replies from the contracts and Orderbook. */
 async function fixture(dryRun = false, partiallyFillable = true) {
   const clock = jest.spyOn(Date, "now").mockReturnValue(now * 1000);
   const provider = new ethers.providers.StaticJsonRpcProvider(
@@ -64,6 +66,7 @@ async function fixture(dryRun = false, partiallyFillable = true) {
     filled: 0n,
     allowance: parseEther("0.25"),
   };
+  /** Encodes the Protector's current quote inputs. A health factor of 1.10 or lower triggers protection. */
   const input = () =>
     encodeQuoteInputs(
       sampleQuoteInputs({
@@ -84,14 +87,16 @@ async function fixture(dryRun = false, partiallyFillable = true) {
       })
     );
 
+  /** Encodes a single return value using the contract's ABI type. */
   const encode = (type: string, value: unknown) =>
     defaultAbiCoder.encode([type], [value]);
+  /** Returns the encoded balance used for both Pool cash and aToken supply. */
   const cash = () => encode("uint256", parseEther("1000"));
   const replies = new Map(
     Object.entries({
       "quoteInputs()": input,
       "borrower()": () => encode("address", borrower),
-      // Bits 56 and 63 mark the V3 reserve as active and allow flash loans.
+      // In a V3 reserve, bit 56 means active and bit 63 allows flash loans.
       "getConfiguration(address)": () =>
         encode("uint256", (1n << 56n) | (1n << 63n)),
       "getReserveAToken(address)": () => encode("address", address(8)),
@@ -106,6 +111,7 @@ async function fixture(dryRun = false, partiallyFillable = true) {
     }).map(([signature, reply]) => [id(signature).slice(0, 10), reply] as const)
   );
   jest.spyOn(provider, "getCode").mockResolvedValue(code);
+  /** Returns the mock reply for the four-byte method selector. Throws if the selector is unknown. */
   const rpc: typeof provider.call = async (tx) => {
     const reply = replies.get(String(tx.data).slice(0, 10));
     if (!reply) throw Error("Unexpected contract call " + tx.data);
@@ -114,6 +120,7 @@ async function fixture(dryRun = false, partiallyFillable = true) {
   const read = jest.spyOn(provider, "call").mockImplementation(rpc);
 
   const { getQuote } = buyBook((buy) => buy * 1_000_000_000n + 1n);
+  /** Builds a BUY order from the quote and returns it with a mock signature and the chosen fill mode. */
   const sign = jest.fn(
     async (owner: string, _params: unknown, data: string) => {
       const [sellToken, buyToken, sellAmount, buyAmount, appData, validTo] =
@@ -143,6 +150,7 @@ async function fixture(dryRun = false, partiallyFillable = true) {
       };
     }
   );
+  /** Returns the ID of the submitted order, using the hash of its appData. */
   const sendOrder = jest.fn(async (payload: OrderCreation & { from: string }) =>
     computeOrderUid(
       domain,
@@ -178,6 +186,7 @@ async function fixture(dryRun = false, partiallyFillable = true) {
     },
   } as unknown as ChainContext;
 
+  /** Sends a ConditionalOrderCreated event to Watchtower at block 100. Changing the transaction simulates an edit. */
   const register = (
     owner = protector,
     orderHandler = handler,
@@ -193,6 +202,7 @@ async function fixture(dryRun = false, partiallyFillable = true) {
     } as ethers.providers.Log);
   };
   await register();
+  /** Polls at block 100 plus the offset, advancing local and block time by 12 seconds per block. */
   const poll = (offset = 0) => {
     const timestamp = now + 12 * offset;
     clock.mockReturnValue(timestamp * 1000);
@@ -201,12 +211,14 @@ async function fixture(dryRun = false, partiallyFillable = true) {
       timestamp,
     } as ethers.providers.Block);
   };
+  /** Reopens the database, reloads the registry and switches to live polling. */
   const restart = async () => {
     await db.close();
     db = new Level(directory, { valueEncoding: "json" });
     const registry = await Registry.load(storage, String(chainId), 100);
     Object.assign(context, { dryRun: false, registry });
   };
+  /** Returns the owner's first conditional order from the current registry. */
   const rule = (owner = protector) =>
     [...(context.registry.ownerOrders.get(owner) ?? [])][0];
   return {
@@ -237,14 +249,14 @@ it.each([false, true])("resends the same UID (partial %s)", async (partial) => {
   await f.restart();
   f.getOrder.mockRejectedValue(apiError(404));
 
-  // After a 404, keep the ID but don't resend with zero allowance.
+  // After a 404, revoked approval prevents a resend. Watchtower still tracks the original ID.
   const allowance = f.state.allowance;
   f.state.allowance = ethers.constants.Zero;
   await f.poll(1);
   expect(f.sendOrder).toHaveBeenCalledTimes(1);
   expect(f.rule().aave?.attempt?.uid).toBe(original?.uid);
 
-  // Edit the rule while the Protector checks the signature.
+  // Once approval is restored, an edit during the signature check can still block the resend.
   f.state.allowance = allowance;
   f.read.mockImplementation(async (...args) => {
     const result = await f.rpc(...args);
@@ -434,6 +446,7 @@ it.each([false, true])(
 
     const visits: string[] = [];
     let release!: () => void;
+    // The first two polls wait here so we can check that no other poll starts.
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });

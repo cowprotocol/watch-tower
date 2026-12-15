@@ -55,7 +55,9 @@ export enum OrderStatus {
   FILLED = 2,
 }
 
+/** A registered conditional order, its last poll result and the orders it generated. */
 export type ConditionalOrder = {
+  /** Aave repayment details saved for this conditional order. */
   aave?: AaveRuleState;
 
   /**
@@ -65,9 +67,7 @@ export type ConditionalOrder = {
    */
   id: string;
 
-  /**
-   * The transaction hash that created the conditional order (useful for debugging purposes)
-   */
+  /** Hash of the registration transaction. For a Protector, this is the most recent registration under the same ID. */
   tx: string;
 
   /**
@@ -75,19 +75,14 @@ export type ConditionalOrder = {
    */
   params: ConditionalOrderParams;
 
-  /**
-   * The merkle proof if the conditional order is belonging to a merkle root
-   * otherwise, if the conditional order is a single order, this is null
-   */
+  /** Merkle root and path for an order registered in a tree. Direct registrations use null. */
   proof: Proof | null;
   /**
    *  Map of discrete order hashes to their status
    */
   orders: Map<OrderUid, OrderStatus>;
 
-  /**
-   * the address to poll for orders (may, or **may not** be `ComposableCoW`)
-   */
+  /** Address of the contract that emitted the registration event. */
   composableCow: string;
 
   /**
@@ -186,10 +181,7 @@ export interface RegistryBlock {
 
 export type OrdersPerOwner = Map<Owner, Set<ConditionalOrder>>;
 
-/**
- * Models the state between executions.
- * Contains a map of owners to conditional orders and the last time we sent an error.
- */
+/** Watchtower's record of one chain's conditional orders, signed requests and last processed block. */
 export class Registry {
   version = CONDITIONAL_ORDER_REGISTRY_VERSION;
   ownerOrders: OrdersPerOwner;
@@ -198,14 +190,7 @@ export class Registry {
   lastNotifiedError: Date | null;
   lastProcessedBlock: RegistryBlock | null;
   readonly logger = getLogger({ name: "Registry" });
-  /**
-   * Instantiates a registry.
-   * @param ownerOrders What map to populate the registry with
-   * @param storage storage service to use
-   * @param network Which network the registry is for
-   * @param lastNotifiedError The last time we sent an error
-   * @param lastProcessedBlock The last block we processed
-   */
+  /** Initializes the registry with this network's orders and last processed block. */
   constructor(
     ownerOrders: OrdersPerOwner,
     storage: DBService,
@@ -220,12 +205,7 @@ export class Registry {
     this.lastProcessedBlock = lastProcessedBlock;
   }
 
-  /**
-   * Get the raw conditional orders key from the registry.
-   * @param storage The storage service to use
-   * @param network The network to dump the registry for
-   * @returns The conditional orders that are in the registry
-   */
+  /** Returns the saved conditional orders as public JSON without reading signed requests. */
   public static async dump(
     storage: DBService,
     network: string
@@ -234,13 +214,7 @@ export class Registry {
     return JSON.stringify(ownerOrders, replacer, 2);
   }
 
-  /**
-   * Load the registry from storage.
-   * @param storage to load the registry from
-   * @param network that the registry is for
-   * @param genesisBlockNumber the block number of the genesis block
-   * @returns a registry instance
-   */
+  /** Restores the orders and last processed block together. A damaged record stops startup to avoid duplicate submissions. */
   public static async load(
     storage: DBService,
     network: string,
@@ -297,15 +271,17 @@ export class Registry {
     return pruned;
   }
 
-  /** Save the orders, signed requests and last block together so they agree after a restart. */
+  /** Saves the conditional orders, signed requests and last processed block in a single database write. */
   public async write(): Promise<void> {
     const payloads: SavedPayloads = Object.create(null);
     const batch = this.storage.getDB().batch();
+    /** Queues a database write for this network, or a deletion if the value is undefined. */
     const save = (key: string, value?: string) => {
       const storageKey = getNetworkStorageKey(key, this.network);
       if (value === undefined) batch.del(storageKey);
       else batch.put(storageKey, value);
     };
+    // The signed requests go under a separate database key so public registry reads can skip them.
     const orders = JSON.stringify(this.ownerOrders, (key, value) =>
       replacer(key, value, payloads)
     );
@@ -334,12 +310,13 @@ export class Registry {
     );
   }
 
-  /** Leave signatures out of the public JSON. */
+  /** Returns the current conditional orders as JSON without signed requests. */
   public stringifyOrders(): string {
     return JSON.stringify(this.ownerOrders, replacer);
   }
 }
 
+/** Restores the registry's maps and sets from JSON arrays. */
 function reviver(_key: any, value: any) {
   if (typeof value === "object" && value !== null) {
     if (value.dataType === "Map") {
@@ -351,6 +328,7 @@ function reviver(_key: any, value: any) {
   return value;
 }
 
+/** Encodes maps and sets as arrays. For database writes, it also collects signed requests. */
 function replacer(key: string, value: unknown, payloads?: SavedPayloads) {
   if (key === "aave" && value)
     return encodeAaveState(value as AaveRuleState, payloads);
@@ -370,7 +348,7 @@ function replacer(key: string, value: unknown, payloads?: SavedPayloads) {
   }
 }
 
-/** Without the saved orders, restarting at the next block skips earlier registrations. */
+/** Reads the orders and last processed block together. At startup it also reads signed requests and the last error notification time. */
 async function readRegistrySnapshot(
   storage: DBService,
   network: string,
@@ -387,6 +365,7 @@ async function readRegistrySnapshot(
     await storage
       .getDB()
       .getMany(keys.map((key) => getNetworkStorageKey(key, network)));
+  // Resuming after the saved block without its orders would skip every earlier registration.
   if (
     savedOrders === undefined &&
     (savedBlock !== undefined ||
@@ -399,6 +378,7 @@ async function readRegistrySnapshot(
     throw new Error(`Missing order registry for network ${network}${start}`);
   }
   if (savedOrders === "") throw new Error("Invalid order registry");
+  // The oldest registries have no version number and use the version 1 format.
   const version = Number(storedVersion ?? 1);
   if (
     !Number.isInteger(version) ||
@@ -414,7 +394,6 @@ async function readRegistrySnapshot(
   )
     throw new Error("Invalid order registry");
 
-  // Only startup needs to restore signed requests.
   if (startup) restoreAaveAttempts(ownerOrders, payloads);
 
   const numOrders = getOrdersCountFromOrdersPerOwner(ownerOrders);
@@ -428,6 +407,7 @@ async function readRegistrySnapshot(
   return { ownerOrders, savedBlock, savedError, numOrders };
 }
 
+/** Restores the orders and computes any IDs missing from a version 1 registry. */
 function parseConditionalOrders(
   serializedConditionalOrders: string | undefined,
   _version: number | undefined
@@ -441,9 +421,7 @@ function parseConditionalOrders(
     Set<Omit<ConditionalOrder, "id"> & { id?: string }>
   > = JSON.parse(serializedConditionalOrders, reviver);
 
-  // The conditional order id was added in version 2
   if (_version && _version < 2) {
-    // Migrate model: Add the missing order Id
     for (const orders of ownerOrders.values()) {
       for (const order of orders.values()) {
         if (!order.id) {

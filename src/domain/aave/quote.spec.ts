@@ -21,11 +21,15 @@ const market = hexZeroPad("0x02", 20);
 const collateral = hexZeroPad("0x03", 20);
 const debt = hexZeroPad("0x04", 20);
 const expiry = 1_795_433_300;
-const oracleRate = 1_000_000_000n; // Wei of collateral for one base unit of debt.
+// At 1,000 USDC per WETH, one millionth of a USDC costs a billion wei.
+const oracleRate = 1_000_000_000n;
+/** Converts a decimal string to a bigint scaled by 10^18 for WETH amounts and health factors. */
 const wei = (amount: string) => parseEther(amount).toBigInt();
 
+/** The balances, protection settings and other values a test can replace in the Protector's response. */
 type InputOverrides = Parameters<typeof decodedQuoteInputs>[0];
 
+/** Creates a V3 position with enough liquidity to borrow the full debt and withdraw all collateral. */
 function snapshot({ config, position, ...rest }: InputOverrides = {}) {
   const inputs = decodedQuoteInputs({
     flashLoanFeeBps: 5,
@@ -46,6 +50,7 @@ function snapshot({ config, position, ...rest }: InputOverrides = {}) {
   };
 }
 
+/** Creates a V4 position with the same balances as snapshot() and any extra debt from other reserves. */
 function portfolio(overrides: InputOverrides = {}, otherDebt = 0n) {
   const base = snapshot(overrides);
   return {
@@ -60,6 +65,7 @@ function portfolio(overrides: InputOverrides = {}, otherDebt = 0n) {
   };
 }
 
+/** Runs `quoteAaveProtection` with the test Protector and expiry. Defaults to a V3 position. */
 function quote(
   book: Pick<OrderBookApi, "getQuote">,
   inputs: AaveQuoteInputs = snapshot()
@@ -75,6 +81,7 @@ beforeAll(() => {
   );
 });
 
+/** Checks that the projected health factor reaches the target and the collateral debit stays within the borrower's approval. */
 function checkTarget(
   result: { projectedHealthFactor: bigint; estimatedCollateralDebit: bigint },
   inputs: AaveQuoteInputs
@@ -94,6 +101,7 @@ it("buys the principal and premium by the borrower's earlier expiry", async () =
   const loan = JSON.parse(result.appData).metadata.flashloan;
   const principal = BigInt(loan.amount);
   expect(result.principal).toBe(principal);
+  // The lender rounds the 5 basis point fee up before adding it to the principal.
   const repayment = principal + (principal * 5n + 9999n) / 10000n;
   expect(principal).toBeGreaterThan(28_000_000n);
   expect(principal).toBeLessThan(30_000_000n);
@@ -152,7 +160,7 @@ it.each(["unavailable", "outside tolerance", "exaggerated SELL"] as const)(
       getQuote: jest.fn(async (request: OrderQuoteRequest) => {
         if ("buyAmountAfterFee" in request) {
           if (scenario !== "outside tolerance") throw Error("NoLiquidity");
-          // Make the BUY too cheap for V4's oracle limit.
+          // One wei buys a millionth of a USDC here, far more than V4 allows at the oracle price.
           return response(request, {
             buyAmount: request.buyAmountAfterFee,
             sellAmount: request.buyAmountAfterFee,
@@ -196,7 +204,7 @@ it.each(["unavailable", "outside tolerance", "exaggerated SELL"] as const)(
       partiallyFillable: true,
       feeAmount: "0",
     });
-    // Round up the collateral first. Add the fixed fee once.
+    // Only the swap cost scales with the debt tokens we need. The fee stays fixed.
     expect(BigInt(result.order.sellAmount)).toBe(
       (buy * (budget - fee) + proceeds - 1n) / proceeds + fee
     );
@@ -239,6 +247,7 @@ it.each([
 ] as const)(
   "rechecks the resized BUY at the new %s USDC/WETH price",
   async (secondPrice, succeeds) => {
+    // The first quote buys 950 USDC per WETH. The larger loan misses the target if that price falls to 800.
     const rates = [950_000_000n, parseUnits(secondPrice, 6).toBigInt()];
     const api = buyBook((buy) => {
       const rate = rates.shift();
@@ -277,6 +286,7 @@ it.each([
 ] as const)(
   "resizes within %s WETH approval at a fixed %s WETH fee",
   async (approval, fee, tolerance, principal, repayment, hf) => {
+    /** Returns the collateral cost at the oracle price, including the fixed trading fee. */
     const cost = (buy: bigint) => buy * oracleRate + wei(fee);
     const api = buyBook(cost, { feeAmount: wei(fee).toString() });
     const inputs = snapshot({
@@ -297,8 +307,10 @@ it.each([
 );
 
 it("rejects a resized BUY if its new fixed fee breaks oracle tolerance", async () => {
+  /** Creates a mock Orderbook that charges the given fee on top of the oracle price. */
   const atFee = (fee: bigint) =>
     buyBook((buy) => buy * oracleRate + fee, { feeAmount: fee.toString() });
+  // The first BUY costs 0.001 WETH in fees. The second costs 0.002 WETH at the same rate.
   const api = atFee(wei("0.002"));
   api.getQuote.mockImplementationOnce(atFee(wei("0.001")).getQuote);
   expect(await quote(api)).toMatchObject({
@@ -379,7 +391,7 @@ it("encodes the handler quote in Solidity field order", () => {
     appData: id("standard app data"),
     validTo: 99,
   };
-  // Expected bytes from Solidity's `abi.encode` for this Quote.
+  // Fixed values in Solidity field order catch a change to the local Quote ABI.
   const words = [
     "1",
     "2",

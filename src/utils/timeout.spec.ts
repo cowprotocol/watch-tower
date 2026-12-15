@@ -42,6 +42,7 @@ describe("withTimeout", () => {
 });
 
 it("caps a request by both its timeout and the remaining time", () => {
+  // The clock stays fixed so each assertion measures only the effect of the deadline.
   const nowMs = 100;
   const requestCapMs = 50;
   const timeLeftMs = 25;

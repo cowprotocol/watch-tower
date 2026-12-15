@@ -20,15 +20,15 @@ export interface Config {
     orderBookApi?: string;
     pageSize?: number;
     /**
-     * Poll up to this many owners with only Aave rules at once. The default is one. Other owners run alone.
+     * Maximum number of owners Watchtower can poll together. Defaults to one. Only owners whose orders all use the Aave handler can run together.
      */
     aavePollingConcurrency?: number;
     /**
-     * Set the handler address for the selected Protectors. Leave it out to disable Aave polling.
+     * Address of the contract that builds Aave repayment orders on this chain. Without it, Aave polling stays off.
      */
     aaveProtectionHandler?: string;
     /**
-     * For each Protector address, give the Aave version and the hash of its runtime bytecode.
+     * Each Protector address maps to its Aave version and the expected Keccak-256 hash of its runtime bytecode.
      */
     aaveDeployments?: {
       [k: string]: {

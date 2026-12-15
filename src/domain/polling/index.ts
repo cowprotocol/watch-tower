@@ -153,10 +153,10 @@ const API_ERRORS_DROP: DropApiErrorsArray = [
 // ApiErrors.WrongOwner - this is always the from as it's an EIP-1271 signature
 // ApiErrors.InvalidSignature - only for EOA signatures and we don't use them
 // ApiErrors.IncompatibleSigningScheme - we control this in the watch-tower
-// ApiErrors.AppDataHashMismatch - we never submit full appData
+// `AppDataHashMismatch` requires both the appData document and its hash. `postDiscreteOrder` sends only the hash.
 
 const CHUNK_SIZE = 50; // How many orders to process before saving
-// Keep dry-run schedules in memory so they cannot delay live polls after a restart.
+// The latest dry-run result and registration transaction hash for each Aave conditional order. A restart clears these records.
 const aaveDryRunHints = new WeakMap<
   ConditionalOrder,
   { tx: string; result: PollResult }
@@ -178,12 +178,7 @@ const TIMEOUT_ERROR_KEY = "Timeout";
  */
 export const ORDER_BOOK_API_TIMEOUT_MS = 40_000;
 
-/**
- * Watch for new blocks and check for orders to place
- *
- * @param context chain context
- * @param event block event
- */
+/** Polls the selected owners' conditional orders and submits any orders they produce, unless this is a dry run. */
 export async function checkForAndPlaceOrder(
   context: ChainContext,
   block: ethers.providers.Block,
@@ -194,6 +189,7 @@ export async function checkForAndPlaceOrder(
   const isSelected = policy.selectedOwners(addresses);
   const { ownerOrders, numOrders, numOwners } = registry;
 
+  // During startup, use the latest block to check orders registered in earlier blocks.
   const blockNumber = blockNumberOverride || block.number;
   const blockTimestamp = blockTimestampOverride || block.timestamp;
 
@@ -211,20 +207,13 @@ export async function checkForAndPlaceOrder(
   const log = getLogger(loggerParams);
   log.debug(`The registry has ${numOwners} owners and ${numOrders} orders`);
 
-  // Evict discrete orders that can no longer be placed. `orders` is otherwise
-  // append-only and dominates the persisted payload, which every write pays
-  // for twice - once to `JSON.stringify` and once to write to LevelDB.
-  //
-  // This is a whole-registry scan, so it runs once per block rather than
-  // inside `write()`. It must happen before the loop below, because that also
-  // writes every CHUNK_SIZE orders - pruning afterwards would leave the first
-  // post-deploy chunks serialising the full expired registry.
+  // Remove expired order IDs before the first registry write of this poll.
   const pruned = registry.prune(blockTimestamp);
   if (pruned > 0) {
     log.debug(`Pruned ${pruned} expired discrete orders`);
   }
 
-  /** Poll each owner's rules one at a time. */
+  /** Polls one owner's conditional orders in sequence, even when other owners run in parallel. */
   async function pollOwner(
     owner: string,
     conditionalOrders: Set<ConditionalOrder>
@@ -251,23 +240,18 @@ export async function checkForAndPlaceOrder(
         orderNumber,
       });
 
-      // Check if we reached the chunk size
+      // Advance the shared counter before awaiting the write so another owner can't start the same save.
       if (updatedCount >= nextCheckpoint) {
         nextCheckpoint += CHUNK_SIZE;
-        // Delete orders pending delete, if any
         deleteOrders(ordersPendingDelete, conditionalOrders, log, chainId);
-        // Reset tracker
         ordersPendingDelete.clear();
 
         log.debug(`Processed ${updatedCount}, saving registry`);
 
-        // Save the registry after processing each chunk
         await registry.write();
       }
 
-      // Orders persisted before `createdAtEpoch` existed have no age, which
-      // would exempt them from the presign cut-off forever. Stamp them on
-      // first sight so the clock starts now rather than never.
+      // Older records lack a creation time. Start their presign timeout on the first poll.
       if (conditionalOrder.createdAtEpoch === undefined) {
         conditionalOrder.createdAtEpoch = blockTimestamp;
       }
@@ -282,12 +266,12 @@ export async function checkForAndPlaceOrder(
         );
       let lastHint = conditionalOrder.pollResult?.result;
       if (aaveDryRun) {
+        // An edit keeps the same object. Ignore the preview's next poll time if the registration transaction changed.
         const hint = aaveDryRunHints.get(conditionalOrder);
         lastHint = hint?.tx === conditionalOrder.tx ? hint.result : undefined;
         if (lastHint?.result === PollResultCode.DONT_TRY_AGAIN) continue;
       }
 
-      // Apply filtering policy
       if (filterPolicy) {
         const filterResult = filterPolicy.preFilter({
           conditionalOrderId: conditionalOrder.id,
@@ -307,7 +291,6 @@ export async function checkForAndPlaceOrder(
         }
       }
 
-      // Check if the order is due (by epoch)
       if (
         lastHint?.result === PollResultCode.TRY_AT_EPOCH &&
         blockTimestamp < lastHint.epoch
@@ -321,7 +304,6 @@ export async function checkForAndPlaceOrder(
         continue;
       }
 
-      // Check if the order is due (by blockNumber)
       if (
         lastHint?.result === PollResultCode.TRY_ON_BLOCK &&
         blockNumber < lastHint.blockNumber
@@ -337,7 +319,6 @@ export async function checkForAndPlaceOrder(
         continue;
       }
 
-      // Proceed with the normal check
       log.info(`${logOrderDetails}`, conditionalOrder.params);
 
       const registrationTx = conditionalOrder.tx;
@@ -351,7 +332,7 @@ export async function checkForAndPlaceOrder(
         orderNumber
       );
 
-      // Discard the result if the rule changed while we waited.
+      // A new registration clears the old schedule. Ignore a late result that would put it back.
       if (registrationTx !== conditionalOrder.tx) continue;
 
       if (aaveDryRun) {
@@ -369,14 +350,11 @@ export async function checkForAndPlaceOrder(
           result: pollResult,
         };
       }
-      // Order needs saving!
       updatedCount++;
 
-      // Log the result
       const unexpectedError =
         pollResult?.result === PollResultCode.UNEXPECTED_ERROR;
 
-      // Print the polling result
       const isError = pollResult.result !== PollResultCode.SUCCESS;
       const resultDescription =
         pollResult.result +
@@ -397,13 +375,12 @@ export async function checkForAndPlaceOrder(
       hasErrors ||= unexpectedError;
     }
 
-    // Delete orders we don't want to keep watching
     deleteOrders(ordersPendingDelete, conditionalOrders, log, chainId);
   }
 
   const group: Promise<void>[] = [];
   const concurrency = context.aavePollingConcurrency ?? 1;
-  /** Finish the whole group before moving on or reporting an error. */
+  /** Waits for all owners in the current group to finish before throwing the first error, if any. */
   async function flush() {
     const results = await Promise.allSettled(group.splice(0));
     for (const result of results) {
@@ -411,26 +388,25 @@ export async function checkForAndPlaceOrder(
     }
   }
 
-  for (const [owner, rules] of ownerOrders) {
+  for (const [owner, orders] of ownerOrders) {
+    // A previous run may have saved orders for owners outside the current `--only-owner` list.
     if (!isSelected(owner)) continue;
     const onlyAave =
       concurrency > 1 &&
-      Array.from(rules).every((rule) =>
-        AaveRegistration.matchesHandler(context, rule.params.handler)
+      Array.from(orders).every((order) =>
+        AaveRegistration.matchesHandler(context, order.params.handler)
       );
     if (onlyAave) {
-      group.push(pollOwner(owner, rules));
+      group.push(pollOwner(owner, orders));
       if (group.length === concurrency) await flush();
     } else {
-      // An owner with any non-Aave rule waits for the group and runs alone.
+      // An owner with any non-Aave order waits for earlier polls to finish and runs alone.
       if (group.length) await flush();
-      await pollOwner(owner, rules);
+      await pollOwner(owner, orders);
     }
   }
   if (group.length) await flush();
 
-  // It may be handy in other versions of the watch tower implemented in other languages
-  // to not delete owners, so we can keep track of them.
   for (const [owner, conditionalOrders] of ownerOrders) {
     if (conditionalOrders.size === 0) {
       ownerOrders.delete(owner);
@@ -438,20 +414,19 @@ export async function checkForAndPlaceOrder(
     }
   }
 
-  // save the registry - don't catch errors here, as it's now a docker container
-  // and we want to crash if there's an error
+  // Save the registry before throwing if any poll returned `UNEXPECTED_ERROR`.
   await registry.write();
 
   log.debug(
     `After processing orders. Owners=${registry.numOwners}, Orders=${registry.numOrders}`
   );
 
-  // Throw execution error if there was at least one error
   if (hasErrors) {
     throw Error(`At least one unexpected error processing conditional orders`);
   }
 }
 
+/** Deletes a conditional order only if no new registration has replaced it since the poll. */
 function deleteOrders(
   ordersPendingDelete: Map<ConditionalOrder, string>,
   conditionalOrders: Set<ConditionalOrder>,
@@ -473,6 +448,7 @@ function deleteOrders(
   }
 }
 
+/** Polls one conditional order and returns its result. Orders with the configured Aave handler go to `pollAaveProtection`. */
 async function processConditionalOrder(
   owner: string,
   conditionalOrder: ConditionalOrder,
@@ -649,6 +625,7 @@ async function processConditionalOrder(
   }
 }
 
+/** Builds the order ID from the signed order digest, owner and expiry. The digest includes the chain and Settlement contract. */
 function getOrderUid(
   chainId: SupportedChainId,
   orderToSubmit: Order,

@@ -6,10 +6,12 @@ import {
   type AaveRuleState,
 } from "./types";
 
+/** Database key for signed requests, kept separate from the public order details. */
 export const AAVE_ORDER_PAYLOADS = "AAVE_ORDER_PAYLOADS";
+/** The signed Orderbook request for each pending repayment, keyed by order ID. */
 export type SavedPayloads = Record<string, OrderCreation>;
 
-/** Keep signed requests out of the public dump. Anyone with one can submit the order. */
+/** Returns the Aave state with just the attempt's ID and expiry for public output. For storage, saves the signed request separately. */
 export function encodeAaveState(
   state: AaveRuleState,
   payloads?: SavedPayloads
@@ -20,7 +22,7 @@ export function encodeAaveState(
   const { uid, validTo, fromBlock, terms } = attempt;
   if (!payloads) return { ...state, attempt: { uid, validTo } };
 
-  // The Orderbook may have accepted the order even if we lost its reply.
+  // Anyone with the signed request can submit it, so we store it separately from the public order details.
   if (attempt.state === AttemptState.Pending) payloads[uid] = attempt.payload;
   return {
     ...state,
@@ -28,7 +30,7 @@ export function encodeAaveState(
   };
 }
 
-/** Match each pending order to its signed request by ID. */
+/** Restores pending orders' signed requests by ID. Throws if a request is missing or left over. */
 export function restoreAaveAttempts(orders: OrdersPerOwner, stored?: string) {
   const saved: SavedPayloads = JSON.parse(stored ?? "{}");
   if (!saved || typeof saved !== "object" || Array.isArray(saved))
@@ -47,12 +49,12 @@ export function restoreAaveAttempts(orders: OrdersPerOwner, stored?: string) {
     throw new Error("Saved Aave payload without a pending order");
 }
 
-/** Stop on incomplete records so we never replace an order that may still fill. */
+/** Restores a repayment order and attaches its signed request only if the order is pending. */
 function restoreAttempt(
   attempt: Omit<AaveOrderAttempt, "payload">,
   payloads: Map<string, OrderCreation>
 ): AaveOrderAttempt {
-  // Reject the record if the signed request appears in the public order details.
+  // A missing field or an embedded signed request means the record is corrupt. Skipping it could lead to a duplicate order.
   if (
     !attempt ||
     typeof attempt.uid !== "string" ||
@@ -66,7 +68,7 @@ function restoreAttempt(
   }
 
   const { uid, state } = attempt;
-  // Replace old fill totals with a flag. Keep the signed request only for pending orders.
+  // Older records used an object for partial fills. We only need to know whether the handler allowed them.
   if (attempt.terms.partial) {
     attempt.terms.partial = true;
     if (state !== AttemptState.Pending) payloads.delete(uid);
@@ -84,6 +86,7 @@ function restoreAttempt(
   )
     throw new Error(`Invalid or missing signed payload for Aave order ${uid}`);
 
+  // Removing the request prevents a second pending order from claiming the same signature.
   payloads.delete(uid);
   return { ...attempt, state, payload };
 }

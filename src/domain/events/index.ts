@@ -8,7 +8,7 @@ import { ChainContext } from "../../services/chain";
 import {
   ComposableCoW,
   ComposableCoW__factory,
-  type ConditionalOrder as StoredRule,
+  type ConditionalOrder as StoredOrder,
   IConditionalOrder,
   Owner,
   Proof,
@@ -26,21 +26,14 @@ import { policy } from "../polling/filtering";
 
 const composableCow = ComposableCoW__factory.createInterface();
 
-/** Save both new and edited rules. Count only new ones. */
+/** Whether Watchtower skipped the registration, added a new order or updated an existing one. */
 enum RegistrationResult {
   Skipped,
   Added,
   Refreshed,
 }
 
-/**
- * Process a new order event for `ComposableCoW` contract:
- * - `ConditionalOrderCreated`
- * - `MerkleRootSet`
- *
- * @param context chain context
- * @param event transaction event
- */
+/** Saves conditional orders added or updated by this event. */
 export async function processNewOrderEvent(
   context: ChainContext,
   event: providers.Log
@@ -85,6 +78,7 @@ export async function processNewOrderEvent(
   });
 }
 
+/** Applies a registration or Merkle root update to the registry. Returns the last registration result and whether an error occurred. */
 async function decodeAndAddOrder(
   event: providers.Log,
   context: ChainContext
@@ -130,19 +124,16 @@ async function decodeAndAddOrder(
         event.topics
       ) as [string, BytesLike, ComposableCoW.ProofStruct];
 
-      // Discard this owner's rules from older Merkle roots.
       flush(owner, root, registry);
 
-      // Only continue processing if the proofs have been emitted
+      // Location 1 means the event itself contains the orders and their Merkle proofs.
       if (proof.location === 1) {
-        // Decode the proof.data
         const proofData = ethers.utils.defaultAbiCoder.decode(
           ["bytes[]"],
           proof.data as BytesLike
         );
 
         for (const order of proofData) {
-          // Decode the order
           const decodedOrder = ethers.utils.defaultAbiCoder.decode(
             [
               "bytes32[]",
@@ -177,7 +168,7 @@ async function decodeAndAddOrder(
   return { error: false, result };
 }
 
-/** Add new rules. For an existing Protector rule, reset its schedule only when the transaction changes. */
+/** Adds a conditional order. A repeat registration only updates the order if the same Protector used a new transaction. */
 function addOrder(
   tx: string,
   owner: Owner,
@@ -195,7 +186,7 @@ function addOrder(
   const conditionalOrderParams = toConditionalOrderParams(params);
   const conditionalOrderId = ConditionalOrder.leafToId(params);
 
-  // Apply the filter policy, in case this order should be dropped
+  // DROP rejects the registration. SKIP lets Watchtower save the order without polling it.
   if (filterPolicy) {
     const filterResult = filterPolicy.preFilter({
       conditionalOrderId,
@@ -205,7 +196,6 @@ function addOrder(
     });
 
     if (filterResult === policy.FilterAction.DROP) {
-      // Drop the order
       log.info("Not adding the conditional order. Reason: AcceptPolicy: DROP");
       return RegistrationResult.Skipped;
     }
@@ -230,8 +220,9 @@ function addOrder(
     if (!getAreConditionalOrderParamsEqual(stored.params, params)) continue;
     if (!isAave) return RegistrationResult.Skipped;
 
-    // A rule from another contract or a Merkle tree can have identical parameters.
+    // The same parameters can appear in a Merkle tree or a log from another contract. Only update the Protector's direct registration.
     if (!AaveRegistration.isValid(context, owner, stored)) continue;
+    // Replaying the same transaction must leave the next poll time alone.
     if (stored.tx === tx) return RegistrationResult.Skipped;
 
     AaveRegistration.refresh(stored, tx);
@@ -245,25 +236,20 @@ function addOrder(
     salt,
     staticInput,
   });
-  // One rule can produce several orders.
-  const rule: StoredRule = {
+  const registeredOrder: StoredOrder = {
     id: conditionalOrderId,
     tx,
     params,
     proof,
+    // One conditional order can produce several orders over time. Track submitted IDs to avoid duplicates.
     orders: new Map(),
     composableCow,
   };
-  conditionalOrders.add(rule);
+  conditionalOrders.add(registeredOrder);
   return RegistrationResult.Added;
 }
 
-/**
- * Flush the conditional orders of an owner that do not have the merkle root set
- * @param owner to check for conditional orders to flush
- * @param root the merkle root to check against
- * @param registry of all conditional orders
- */
+/** Removes this owner's conditional orders from older Merkle roots. Direct registrations stay in the registry. */
 function flush(owner: Owner, root: BytesLike, registry: Registry) {
   if (!registry.ownerOrders.has(owner)) return;
 
@@ -276,7 +262,6 @@ function flush(owner: Owner, root: BytesLike, registry: Registry) {
       conditionalOrder.proof !== null &&
       conditionalOrder.proof.merkleRoot !== root
     ) {
-      // Delete the conditional order
       conditionalOrders.delete(conditionalOrder);
     }
   }

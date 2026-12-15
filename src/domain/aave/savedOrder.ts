@@ -15,7 +15,7 @@ import { AavePosition, loanRepayment } from "./position";
 import { aaveRpc } from "./request";
 import { AaveVersion, type AaveOrderAttempt } from "./types";
 
-/** Does the signed order still match this token pair and the borrower's limits? */
+/** Returns true if the saved order still matches the position and would reach the target health factor within the borrower's limits. */
 export function savedTermsFit(
   inputs: AaveQuoteInputs,
   attempt: AaveOrderAttempt
@@ -31,7 +31,7 @@ export function savedTermsFit(
   )
     return false;
 
-  // On V4, the token alone cannot identify the reserve.
+  // A V4 market can list the same token twice, so both reserve IDs must still match.
   if (
     position.version === AaveVersion.V4 &&
     (position.collateralReserveId !== inputs.portfolio?.collateralReserveId ||
@@ -39,6 +39,7 @@ export function savedTermsFit(
   )
     return false;
 
+  // The signed buy amount must still equal the loan principal plus the lender's current fee.
   const principal = BigInt(amounts.principal);
   const buyAmount = BigInt(amounts.buyAmount);
   const sellAmount = BigInt(amounts.sellAmount);
@@ -51,7 +52,7 @@ export function savedTermsFit(
   );
 }
 
-/** Recompute the order ID and check the saved trade and loan before resending. */
+/** Returns true if the request matches the saved order ID and terms and uses the Protector's current flash lender. */
 export function matchesSavedOrder(
   owner: string,
   attempt: AaveOrderAttempt,
@@ -60,6 +61,7 @@ export function matchesSavedOrder(
   computeUid: (order: Order) => string
 ) {
   const { terms } = attempt;
+  // The Orderbook receives the full appData document. The order ID covers its hash.
   const hash = ethers.utils.id(payload.appData);
   const uid = computeUid({ ...payload, appData: hash } as Order);
   if (
@@ -68,8 +70,7 @@ export function matchesSavedOrder(
   )
     return false;
 
-  // The ID covers the `appData` hash. Check that the loan in `appData` also matches the saved
-  // terms.
+  // The Protector must receive both the loan and the tokens bought to repay it.
   const loan = JSON.parse(payload.appData).metadata.flashloan;
   return (
     payload.from?.toLowerCase() === owner.toLowerCase() &&
@@ -91,7 +92,7 @@ export function matchesSavedOrder(
   );
 }
 
-/** Check the signature at the same block as the position. ERC-1271 must return `EIP1271_MAGICVALUE`. */
+/** Returns true if the Protector returns the ERC-1271 success code for this order digest and signature at the given block. */
 export async function validSignature(
   protector: AavePositionProtector,
   uid: string,
@@ -99,6 +100,7 @@ export async function validSignature(
   blockNumber: number,
   deadline: number
 ) {
+  // The first 32 bytes of the order ID are the digest the Protector checks.
   const { orderDigest } = extractOrderUidParams(uid);
   const result = await aaveRpc(deadline, "Aave ERC-1271 preview", () =>
     protector.isValidSignature(orderDigest, signature, {

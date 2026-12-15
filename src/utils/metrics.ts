@@ -141,6 +141,7 @@ export const activeOrdersTotal = new client.Gauge({
   labelNames: ["chain_id"],
 });
 
+/** Unix time in seconds when Watchtower last saw two missed repayments in a row for the same conditional order on this chain. */
 export const repeatedAaveMissTimestamp = new client.Gauge({
   name: "watch_tower_aave_repeated_miss_timestamp_seconds",
   help: "Unix time when an Aave rule last had consecutive confirmed missed orders",

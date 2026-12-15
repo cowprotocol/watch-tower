@@ -19,13 +19,19 @@ If running your own watch-tower instance, you will need the following:
 
 ### Aave protection
 
-To enable polling on a network, set `aaveProtectionHandler` and select each Protector address with `--only-owner` or an explicit `ACCEPT` in `filterPolicy.owners`. Select the Protector by its contract address.
+The borrower sets two health factors. The first tells Watchtower when to repay debt. The second is the target after repayment. The borrower's Protector contract registers a conditional order with ComposableCoW.
 
-For each Protector, set `aaveDeployments` at that address to its `version` (3 or 4) and `codeHash` (Keccak-256 of the deployed runtime bytecode). Watchtower checks the code before pricing. A dry run previews the order without submitting it.
+#### Enable Aave polling on one chain
 
-The handler decides whether the BUY can fill in parts. After a restart, Watchtower checks the same UID on Settlement. If a partial fill lifts the health factor above the trigger, the rest can wait until the position qualifies again or the order expires. Older handlers can still require a full fill.
+1. Set `aaveProtectionHandler` to the address of the contract that builds repayment orders.
+2. Select the **Protector contract address** with `--only-owner`. If you omit that flag, set `ACCEPT` for each Protector in `filterPolicy.owners`. The Protector owns the conditional order. The borrower owns the Aave position.
+3. Add each Protector address to `aaveDeployments`. Set `version` to 3 or 4 and `codeHash` to the Keccak-256 hash of the Protector's deployed runtime bytecode. Watchtower checks that hash before requesting a quote.
 
-Set `aavePollingConcurrency` to a positive integer to poll several Aave-only owners together. The default is one. Ordinary and mixed owners run in order between groups.
+Watchtower first checks whether it already submitted a repayment for this conditional order. If protection is needed and there's no saved order to track, it asks the Orderbook how much collateral the repayment will cost. A live poll checks for competing orders before submitting the signed repayment. A dry run skips tracking and stops after verifying the signed order.
+
+The handler decides whether a repayment can trade in parts. After a restart, Watchtower checks the saved order ID for fills. If a partial fill raises the health factor above the trigger, the remainder can trade if protection triggers again before expiry.
+
+`aavePollingConcurrency` sets the maximum number of owners Watchtower can poll together. It defaults to one. Only owners whose orders all use the Aave handler can run together. Watchtower checks each owner's orders in sequence.
 
 ### Docker
 
