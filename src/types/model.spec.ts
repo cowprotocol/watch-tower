@@ -22,10 +22,7 @@ import { initLogging } from "../utils";
 
 initLogging({});
 
-/**
- * Build a GPv2 order uid: `keccak256(orderDigest) || owner || validTo`,
- * i.e. 32 bytes of digest, 20 bytes of owner and 4 bytes of `validTo`.
- */
+/** Builds a GPv2 order ID from a 32-byte digest, a 20-byte owner and a 4-byte expiry. */
 const orderUid = (validTo: number, digestByte = "aa"): string =>
   "0x" +
   digestByte.repeat(32) +
@@ -34,6 +31,7 @@ const orderUid = (validTo: number, digestByte = "aa"): string =>
 
 const NOW = 1_784_857_003;
 
+/** Creates a conditional order with the supplied order IDs marked as submitted. */
 const conditionalOrder = (orders: string[]): ConditionalOrder => ({
   id: "0x01",
   tx: "0x02",
@@ -240,6 +238,7 @@ describe("Registry persistence", () => {
   const validTo = NOW + 600;
 
   const attempt = pendingAttempt(orderUid(validTo), validTo);
+  /** Saves a pending order and block 42 together, then returns the registry and the conditional order. */
   async function storePendingOrder(pending = attempt) {
     const order = conditionalOrder([]);
     order.aave = { attempt: pending };

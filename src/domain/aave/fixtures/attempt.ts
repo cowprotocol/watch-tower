@@ -1,6 +1,7 @@
 import { OrderKind, SigningScheme } from "@cowprotocol/sdk-order-book";
 import { AaveVersion, AttemptState, type PendingAttempt } from "../types";
 
+/** Creates a pending BUY for 20 debt token units, 19 for the principal and 1 for the flash loan fee. */
 export function pendingAttempt(
   uid: string,
   validTo: number,

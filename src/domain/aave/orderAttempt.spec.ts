@@ -17,6 +17,7 @@ beforeEach(() => {
 });
 afterEach(() => jest.restoreAllMocks());
 
+/** Creates a pending repayment order with a mock registry and Orderbook. */
 function fixture() {
   const attempt = pendingAttempt(uid, validTo);
   const rule = { tx: "registered" } as ConditionalOrder;

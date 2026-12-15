@@ -2,7 +2,9 @@ import { ethers } from "ethers";
 import { AavePositionProtector__factory } from "../../../types";
 import type { IAavePositionProtector } from "../../../types/generated/AavePositionProtector";
 
+/** The Solidity struct the Protector returns from quoteInputs. */
 type QuoteInputs = IAavePositionProtector.PositionQuoteDataStruct;
+/** The sample reply fields a test can replace, including individual balances and health factor thresholds. */
 type Overrides = Partial<Omit<QuoteInputs, "config" | "position">> & {
   config?: Partial<QuoteInputs["config"]>;
   position?: Partial<QuoteInputs["position"]>;
@@ -13,6 +15,7 @@ const { parseEther, parseUnits } = ethers.utils;
 
 const protector = AavePositionProtector__factory.createInterface();
 
+/** Creates a Protector reply with the given overrides. By default the borrower owes 92 debt tokens and holds 0.12 collateral tokens. */
 export function sampleQuoteInputs({
   config,
   position,
@@ -49,10 +52,12 @@ export function sampleQuoteInputs({
   };
 }
 
+/** Encodes the Protector's reply as the bytes an RPC call to `quoteInputs` would return. */
 export function encodeQuoteInputs(inputs: QuoteInputs) {
   return protector.encodeFunctionResult("quoteInputs", [inputs]);
 }
 
+/** Returns the sample reply decoded with the Protector ABI so token amounts have the same types as in a real call. */
 export function decodedQuoteInputs(
   overrides: Overrides
 ): IAavePositionProtector.PositionQuoteDataStructOutput {

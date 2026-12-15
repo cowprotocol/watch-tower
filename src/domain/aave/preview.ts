@@ -12,22 +12,21 @@ import { aaveRpc } from "./request";
 import { QuoteError, quoteFailure } from "./outcome";
 import type { quoteAaveProtection } from "./quote";
 
+/** The token addresses, amounts, appData hash and expiry the handler needs to build the order. */
 type ProtectionQuoteInput = Pick<
   Order,
   "sellToken" | "buyToken" | "sellAmount" | "buyAmount" | "appData" | "validTo"
 >;
 
-// The handler takes bytes. The Quote ABI comes from the first argument of
-// `AavePositionProtectionHandlerTest.testFuzz_buildsOrderFromQuote` in composable-cow at
-// `ac2b7c7`.
+// The Quote ABI comes from the first argument of AavePositionProtectionHandlerTest.testFuzz_buildsOrderFromQuote in composable-cow at ac2b7c7.
 const quoteType = ethers.utils.ParamType.from(quoteAbi);
 
-/** Encode just the Quote tuple, as Solidity's `abi.encode` would. */
+/** Encodes the six quote fields as one Solidity struct, matching abi.encode(quote). */
 export function encodeProtectionQuote(quote: ProtectionQuoteInput): string {
   return ethers.utils.defaultAbiCoder.encode([quoteType], [quote]);
 }
 
-/** Use the position's block to check the signed order against the quote. */
+/** Checks the signed order from ComposableCoW against the quote. Returns the order and its Orderbook request on success. */
 export async function prepareAaveOrder(
   contract: Pick<ComposableCoW, "interface" | "getTradeableOrderWithSignature">,
   owner: string,
@@ -46,24 +45,25 @@ export async function prepareAaveOrder(
         params,
         offchainInput,
         [],
+        // The handler must see the same balances we used to price the order.
         { blockTag: blockNumber }
       )
   );
 
-  // Let the handler decide whether this order can fill in parts.
+  // The handler can allow partial fills or require a full fill. All other order fields must match.
   const order = {
     ...quote.order,
     partiallyFillable: returnedOrder.partiallyFillable,
   };
 
-  // The contract returns hashes for the order kind and both balance modes.
+  // The SDK uses strings for the order kind and balance modes. The contract returns their hashes.
   const expected = {
     ...order,
     kind: ethers.utils.id(order.kind),
     sellTokenBalance: ethers.utils.id(order.sellTokenBalance),
     buyTokenBalance: ethers.utils.id(order.buyTokenBalance),
   };
-  // Encode both orders with the same signature so only differences in order fields count.
+  // Both encodings use the same signature so only the order fields can differ. The Protector checks the signature separately.
   const method = "getTradeableOrderWithSignature";
   if (
     contract.interface.encodeFunctionResult(method, [
@@ -75,8 +75,7 @@ export async function prepareAaveOrder(
     return quoteFailure(QuoteError.INVALID_PREVIEW);
   }
 
-  // The signature covers the `appData` hash. The Orderbook needs the full document for the flash
-  // loan instructions.
+  // The signature covers the appData hash. The Orderbook needs the full document to read the flash loan instructions.
   const payload: OrderCreation = {
     ...order,
     from: owner,

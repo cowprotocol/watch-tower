@@ -24,12 +24,12 @@ import {
 import { AAVE_REQUEST_TIMEOUT_MS, SINGLE_ORDERBOOK_ATTEMPT } from "./request";
 
 const SELL_FALLBACK_BUDGET_DIVISOR = 3;
-// We rounded up the highest signature gas cost measured on the pinned V3 and V4 forks.
+// The gas limit rounds up the highest signature verification cost measured on the V3 and V4 forks.
 const AAVE_SIGNATURE_GAS = 150_000;
 
 const appDataSdk = new AppDataSdk();
 
-/** V4 can use a SELL quote to estimate collateral. We always build a BUY for the debt tokens. */
+/** Returns a quote for buying enough debt tokens to repay the flash loan and fee, or a reason the quote failed. */
 export async function quoteAaveProtection(
   api: Pick<OrderBookApi, "getQuote">,
   protector: string,
@@ -46,19 +46,20 @@ export async function quoteAaveProtection(
   if (inputs.portfolio && sizing.pairCannotReachTarget)
     return quoteFailure(QuoteError.PAIR_UNREACHABLE);
 
-  // The oracle gives us a starting amount. The quote may change it.
+  // The first estimate uses the oracle price and the borrower's discount limit. The Orderbook price may change how much we repay.
   const principal = sizing.planRepayment();
   const request = {
     api,
     protector,
     inputs,
+    // Zero means protection has no expiry. Otherwise the order must expire by the borrower's deadline.
     validTo: inputs.config.expiry
       ? Math.min(validTo, inputs.config.expiry)
       : validTo,
   };
   const budgetMs = Math.min(timeoutMs, AAVE_REQUEST_TIMEOUT_MS);
   const deadline = Date.now() + budgetMs;
-  // V4 saves a third of the time for a SELL quote. V3 uses it all for BUY quotes.
+  // V4 reserves a third of the available time for a SELL quote if the BUY quotes fail.
   const buyDeadline = inputs.portfolio
     ? deadline - Math.floor(budgetMs / SELL_FALLBACK_BUDGET_DIVISOR)
     : deadline;
@@ -76,6 +77,7 @@ export async function quoteAaveProtection(
   );
   if (buyResult.ok) return buyResult;
 
+  // The SELL quote tells us how many debt tokens the available collateral would buy. We use that rate for the original loan amount.
   const buy = loanRepayment(principal, inputs.flashLoanFeeBps.toBigInt());
   const budget = sizing.sellBudget(buy);
   if (budget <= 0n) return quoteFailure(QuoteError.PAIR_UNREACHABLE);
@@ -88,14 +90,13 @@ export async function quoteAaveProtection(
     );
     const priced = sizing.priceBuyFromSell(principal, buy, swap);
     if (!priced.ok) {
-      // If the SELL also falls short, keep the BUY error that explains why the pair cannot reach
-      // the target.
+      // When the SELL buys too little, the earlier BUY error may explain why the borrower can't reach the target health factor.
       return priced.code === QuoteError.INSUFFICIENT_PROCEEDS &&
         buyResult.code === QuoteError.PAIR_UNREACHABLE
         ? buyResult
         : priced;
     }
-    // Change only the collateral limit. Keep the debt amount fixed.
+    // The BUY still covers the loan and its fee. Only the maximum collateral cost changes.
     const { sellAmount, ...checks } = priced;
     return {
       ...quote,
@@ -111,6 +112,7 @@ export async function quoteAaveProtection(
   }
 }
 
+/** The Orderbook client, Protector address, position data and expiry shared by all quotes for this repayment. */
 type PricingRequest = {
   api: Pick<OrderBookApi, "getQuote">;
   protector: string;
@@ -118,14 +120,14 @@ type PricingRequest = {
   validTo: number;
 };
 
-/** Try one new loan size. Changing the amount at the same rate cannot fix a price above V4's upper limit. */
+/** Checks a BUY quote and tries one other loan amount if the price suggests it could meet the borrower's limits. */
 async function priceBuyWithOneResize(
   request: PricingRequest,
   sizing: AavePosition,
   principal: bigint,
   deadline: number
 ) {
-  /** Even a rejected amount gives us a rate to try another size. */
+  /** Returns the quoted amounts and the result of checking them against the borrower's limits. */
   const price = async (amount: bigint) => {
     const { swap, ...quote } = await fetchProtectionQuote(
       request,
@@ -141,14 +143,16 @@ async function priceBuyWithOneResize(
   };
 
   const { swap, result } = await price(principal);
+  // Changing the loan amount at the same rate won't fix a price above V4's upper limit.
   if (result.ok || result.code === QuoteError.ABOVE_ORACLE) return result;
 
-  // Get a fresh quote because changing the amount can change the price and fee.
+  // A different amount can change both price and fee, so the new loan needs its own quote.
   const resized = sizing.findRepaymentForQuote(swap);
   if (resized === undefined || resized === principal) return result;
   return (await price(resized)).result;
 }
 
+/** Requests a BUY quote, or a SELL quote if sellBudget is set. Checks the reply and builds a proposed BUY order. */
 async function fetchProtectionQuote(
   { api, protector, inputs, validTo }: PricingRequest,
   principal: bigint,
@@ -159,7 +163,7 @@ async function fetchProtectionQuote(
   const isBuy = sellBudget === undefined;
   const buyAmount = loanRepayment(principal, inputs.flashLoanFeeBps.toBigInt());
 
-  // Rebuild `appData` for each loan size so its signed hash covers the right amount.
+  // The signature covers the hash of appData, which includes the loan amount. A different amount needs a new hash.
   const document = await appDataSdk.generateAppDataDoc({
     appCode: "aave-protection-poc",
     metadata: {
@@ -182,7 +186,7 @@ async function fetchProtectionQuote(
     validTo,
   };
 
-  // The Orderbook accepts `verificationGasLimit` even though this SDK type omits it.
+  // The Orderbook accepts verificationGasLimit for contract signatures. The SDK request type omits it.
   const request: OrderQuoteRequest & { verificationGasLimit: number } = {
     ...terms,
     from: protector,
@@ -202,6 +206,7 @@ async function fetchProtectionQuote(
     verificationGasLimit: AAVE_SIGNATURE_GAS,
   };
 
+  // Time spent building appData counts toward the quote deadline.
   const remaining = deadline - Date.now();
   if (remaining <= 0) throw new AaveInputError(AaveInputIssue.QuoteTimeout);
 
@@ -215,6 +220,7 @@ async function fetchProtectionQuote(
     "Aave flash-loan quote"
   );
 
+  // The tokens, order kind, expiry and appData hash must match. If the reply includes a sender or receiver, it must be the Protector.
   if (
     quoteId == null ||
     (from !== undefined && from.toLowerCase() !== protector.toLowerCase()) ||
@@ -228,13 +234,12 @@ async function fetchProtectionQuote(
   )
     throw new AaveInputError(AaveInputIssue.InconsistentQuote);
 
-  // A BUY fixes the debt tokens we receive. A SELL fixes the collateral we spend, including the
-  // fee.
   const swap = {
     bought: BigInt(quote.buyAmount),
     sold: BigInt(quote.sellAmount),
     fee: BigInt(quote.feeAmount),
   };
+  // A BUY specifies how many debt tokens to receive. A SELL specifies how much collateral to spend, including the trading fee.
   const matchesAmount = isBuy
     ? swap.bought === buyAmount
     : swap.sold + swap.fee === sellBudget;
@@ -242,23 +247,24 @@ async function fetchProtectionQuote(
   if (!matchesAmount || swap.bought <= 0n || swap.sold <= 0n || swap.fee < 0n)
     throw new AaveInputError(AaveInputIssue.InconsistentQuote);
 
-  // The trading fee comes out of collateral. We pay the flash loan fee in debt tokens.
   return {
     swap,
     principal,
     order: {
       ...terms,
       appData: appDataHash,
+      // The trading fee is already in sellAmount, so feeAmount must be zero. The flash loan fee is in buyAmount.
       sellAmount: (swap.sold + swap.fee).toString(),
       buyAmount: buyAmount.toString(),
       feeAmount: "0",
       kind: OrderKind.BUY,
+      // The handler can still require the whole order to fill at once.
       partiallyFillable: true,
       sellTokenBalance: OrderBalance.ERC20,
       buyTokenBalance: OrderBalance.ERC20,
     } satisfies Order,
     appData,
-    // The Orderbook can find or create a BUY quote. A SELL quote ID won't work.
+    // The Orderbook can't use a SELL quote ID for the final BUY.
     quoteId: isBuy ? quoteId : undefined,
   };
 }

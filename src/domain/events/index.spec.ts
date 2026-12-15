@@ -26,6 +26,7 @@ const params = {
   staticInput: "0x",
 };
 
+/** Creates an empty registry and a chain where only one Protector has an explicit `ACCEPT` entry. */
 function fixture() {
   const registry = {
     ownerOrders: new Map<string, Set<ConditionalOrder>>(),
@@ -43,6 +44,7 @@ function fixture() {
     }),
   } as unknown as ChainContext;
 
+  /** Sends a registration event to Watchtower. Reusing `tx` replays the same event. */
   async function register({
     address = emitter,
     protector = owner,
@@ -60,7 +62,7 @@ function fixture() {
   return { registry, context, register };
 }
 
-it("only accepts a direct rule from the configured emitter and an explicitly allowed Protector", async () => {
+it("accepts only a selected Protector registering directly through the configured ComposableCoW", async () => {
   const { context, register, registry } = fixture();
   await register({ address: owner });
   await register({ protector: emitter });
@@ -79,14 +81,15 @@ it("only accepts a direct rule from the configured emitter and an explicitly all
 
 it.each([AttemptState.Accepted, AttemptState.Pending] as const)(
   "resets the schedule and keeps the %s order after an edit",
-  checkRuleEdit
+  checkRegistrationUpdate
 );
 
-async function checkRuleEdit(
+/** Checks that an edit clears the poll schedule and preserves the pending or accepted repayment. */
+async function checkRegistrationUpdate(
   state: AttemptState.Accepted | AttemptState.Pending
 ) {
   const { registry, register } = fixture();
-  // Another contract already registered a rule with the same parameters.
+  // The parameters match, but another contract emitted this registration. It must stay separate.
   const foreign = {
     params,
     composableCow: owner,
@@ -99,7 +102,7 @@ async function checkRuleEdit(
   await register();
   expect(registry.write).toHaveBeenCalledTimes(1);
   const standing = [...orders].find((order) => order.composableCow === emitter);
-  if (!standing) throw new Error("Missing registered rule");
+  if (!standing) throw new Error("Missing Protector registration");
   expect(standing.orders).toEqual(new Map());
   const pending = pendingAttempt(ethers.utils.id("order"), 400);
   const attempt: AaveOrderAttempt =
@@ -110,7 +113,10 @@ async function checkRuleEdit(
   standing.pollResult = {
     lastExecutionTimestamp: 10,
     blockNumber: 12,
-    result: { result: PollResultCode.TRY_NEXT_BLOCK, reason: "old rule" },
+    result: {
+      result: PollResultCode.TRY_NEXT_BLOCK,
+      reason: "previous registration",
+    },
   };
 
   await register();
@@ -123,7 +129,7 @@ async function checkRuleEdit(
   expect(registry.write).toHaveBeenCalledTimes(2);
 }
 
-it("tracks each configured Protector independently and keeps ordinary duplicate handling", async () => {
+it("tracks two Protectors separately and ignores a duplicate order from another handler", async () => {
   const { context, register, registry } = fixture();
   Object.assign(context, { addresses: [owner, emitter] });
   await register();

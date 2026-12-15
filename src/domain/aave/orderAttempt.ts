@@ -24,7 +24,7 @@ import {
   type AaveRuleState,
 } from "./types";
 
-/** Block time is in seconds. The request deadline is in milliseconds. */
+/** The conditional order, registry and Orderbook used for one poll. Block time is in seconds and the deadline is in milliseconds. */
 type AttemptPoll = {
   rule: ConditionalOrder;
   blockTimestamp: number;
@@ -37,28 +37,32 @@ type AttemptPoll = {
 };
 
 const MIN_ORDER_VALIDITY_SECONDS = 60;
+// Extra time after expiry for the Orderbook to report a trade.
 const ORDER_STATUS_GRACE_SECONDS = 30;
-const HTTP_TOO_EARLY = 425; // Our Node types omit HTTP 425.
+const HTTP_TOO_EARLY = 425; // Our Node types have no constant for HTTP 425.
 const errors = OrderPostError.errorType;
+// Orderbook errors that delay the next quote after a rejected first submission.
 const REQUOTE_ERRORS = new Set([
   errors.QUOTE_NOT_FOUND,
   errors.INVALID_QUOTE,
   errors.INSUFFICIENT_VALID_TO,
   errors.INVALID_EIP1271SIGNATURE,
-  // The settlement callback supplies the collateral and approval, so either may be missing now.
+  // The settlement callback supplies collateral and approval. Either can be missing at submission.
   errors.INSUFFICIENT_BALANCE,
   errors.INSUFFICIENT_ALLOWANCE,
 ]);
 
+/** Returns a poll result that schedules another check on the next block. */
 export function retry(reason: string): PollResultErrors {
   return { result: PollResultCode.TRY_NEXT_BLOCK, reason };
 }
 
-/** Use Unix seconds for the next poll. */
+/** Returns a poll result that schedules the next check at `epoch`, a Unix timestamp in seconds. */
 export function retryAt(epoch: number, reason: string): PollResultErrors {
   return { result: PollResultCode.TRY_AT_EPOCH, epoch, reason };
 }
 
+/** Checks whether the returned order ID matches the expected ID, ignoring case. */
 function matchesUid(expected: string, actual: unknown) {
   return (
     typeof actual === "string" &&
@@ -66,7 +70,7 @@ function matchesUid(expected: string, actual: unknown) {
   );
 }
 
-/** Send only if more than a minute remains before expiry. */
+/** Returns true if the poll has time left and the order has more than a minute before expiry. */
 function canPost(validTo: number, blockTimestamp: number, deadline: number) {
   return (
     remainingRequestTime(deadline, AAVE_REQUEST_TIMEOUT_MS) > 0 &&
@@ -74,13 +78,14 @@ function canPost(validTo: number, blockTimestamp: number, deadline: number) {
   );
 }
 
-/** Count acceptance once, even if later lookups confirm it again. */
+/** Updates the saved submission status and removes the signed request. */
 export function recordOutcome(
   aave: AaveRuleState,
   attempt: AaveOrderAttempt,
   state: AttemptState.Accepted | AttemptState.LookupOnly,
   labels?: string[]
 ) {
+  // Repeated confirmations must not increase the acceptance count.
   if (
     state === AttemptState.Accepted &&
     attempt.state !== AttemptState.Accepted &&
@@ -88,19 +93,19 @@ export function recordOutcome(
   )
     metrics.orderBookDiscreteOrdersTotal.labels(...labels).inc();
 
-  // Drop the signature when we can no longer resend.
+  // Neither state allows a resend, so we can discard the signature.
   const { uid, validTo, terms, fromBlock } = attempt;
   aave.attempt = { uid, validTo, terms, fromBlock, state };
 }
 
-/** If the reply is unclear, keep the original ID for the next lookup. */
+/** Sends the saved request once. If the reply never arrives, the order stays pending under its original ID. */
 async function postSavedOrder(
   { context, blockTimestamp, metricLabels: labels, deadline }: AttemptPoll,
   aave: AaveRuleState,
   attempt: PendingAttempt
 ): Promise<PollResultErrors> {
   const { uid, validTo, payload } = attempt;
-  /** Never put a signed request in metric labels. */
+  /** Counts Orderbook errors by status and type when metric labels are available. */
   function recordError(status: string, type = "Unknown") {
     if (labels)
       metrics.orderBookErrorsTotal.labels(...labels, status, type).inc();
@@ -124,13 +129,14 @@ async function postSavedOrder(
       return retry(`Aave protection order ${uid} accepted`);
     }
 
-    // Even if the reply names another order, keep checking the ID we signed.
+    // The reply names a different order. We can still check the original ID, but we cannot safely resend the request.
     recordOutcome(aave, attempt, AttemptState.LookupOnly);
     recordError("response", "UidMismatch");
     return retry(`Aave orderbook returned a different UID for ${uid}`);
   } catch (error) {
     const detail = aaveErrorReason(error);
     const reason = `Aave order ${uid}: ${detail}`;
+    // The Orderbook may have accepted the order before the connection failed.
     if (!(error instanceof OrderBookApiError)) {
       if (error instanceof TimeoutError) recordError("timeout", "Timeout");
       else recordError("request");
@@ -148,7 +154,7 @@ async function postSavedOrder(
     );
     if (cooldown !== undefined) return retryAt(cooldown, reason);
 
-    // These errors leave us unsure whether the Orderbook accepted the order.
+    // None of these errors confirms a rejection. The original request stays pending.
     if (
       status < http.HTTP_STATUS_BAD_REQUEST ||
       status >= http.HTTP_STATUS_INTERNAL_SERVER_ERROR ||
@@ -158,6 +164,7 @@ async function postSavedOrder(
     )
       return retry(reason);
 
+    // A rejected first submission leaves no live order to track.
     delete aave.attempt;
     return type && REQUOTE_ERRORS.has(type)
       ? retryAt(
@@ -168,7 +175,7 @@ async function postSavedOrder(
   }
 }
 
-/** Save the signed order first. The Orderbook might accept it even if we miss the reply. */
+/** Saves the signed request before sending it. A new registration during the write cancels the submission. */
 export async function submitOrder(
   poll: AttemptPoll,
   attempt: PendingAttempt
@@ -177,7 +184,7 @@ export async function submitOrder(
   const registration = rule.tx;
   const aave: AaveRuleState = (rule.aave ??= {});
 
-  // Set the ID before awaiting the write so other polls see it.
+  // Other polls need to see the pending order while the database write is still in progress.
   aave.attempt = attempt;
   try {
     await context.registry.write();
@@ -186,7 +193,7 @@ export async function submitOrder(
     throw error;
   }
 
-  // The rule may have changed while we saved the signed request.
+  // If the Protector registered again during the write, the quote may reflect the borrower's old limits.
   if (registration !== rule.tx) {
     delete aave.attempt;
     return retry("Aave registration changed before submission");
