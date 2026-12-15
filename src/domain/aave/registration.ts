@@ -41,7 +41,7 @@ export class AaveRegistration {
     );
   }
 
-  /** A settings change can leave the rule ID unchanged. Poll again to read the new settings. */
+  /** A settings change can leave the rule ID unchanged. Poll again to read the new settings. Keep tracking the old order because it can still trade. */
   static refresh(stored: ConditionalOrder, tx: string) {
     stored.tx = tx;
     delete stored.pollResult;

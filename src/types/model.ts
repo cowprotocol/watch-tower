@@ -1,3 +1,4 @@
+import type { AaveRuleState } from "../domain/aave/types";
 import Slack = require("node-slack");
 
 import { BytesLike } from "ethers";
@@ -49,6 +50,8 @@ export enum OrderStatus {
 }
 
 export type ConditionalOrder = {
+  aave?: AaveRuleState;
+
   /**
    * Id of the conditional order (which also happens to be the key used for `ctx` in the ComposableCoW contract).
    *

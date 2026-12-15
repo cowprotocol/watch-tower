@@ -1,3 +1,5 @@
+import { AttemptState, type AaveOrderAttempt } from "../aave/types";
+import { pendingAttempt } from "../aave/fixtures/attempt";
 import { setGlobalAdapter } from "@cowprotocol/cow-sdk";
 import { PollResultCode } from "@cowprotocol/sdk-composable";
 import { EthersV5Adapter } from "@cowprotocol/sdk-ethers-v5-adapter";
@@ -75,7 +77,14 @@ it("only accepts a direct rule from the configured emitter and an explicitly all
   ).toBe(false);
 });
 
-it("resets the schedule only when the Protector edits its rule", async () => {
+it.each([AttemptState.Accepted, AttemptState.Pending] as const)(
+  "resets the schedule and keeps the %s order after an edit",
+  checkRuleEdit
+);
+
+async function checkRuleEdit(
+  state: AttemptState.Accepted | AttemptState.Pending
+) {
   const { registry, register } = fixture();
   // Another contract already registered a rule with the same parameters.
   const foreign = {
@@ -92,6 +101,12 @@ it("resets the schedule only when the Protector edits its rule", async () => {
   const standing = [...orders].find((order) => order.composableCow === emitter);
   if (!standing) throw new Error("Missing registered rule");
   expect(standing.orders).toEqual(new Map());
+  const pending = pendingAttempt(ethers.utils.id("order"), 400);
+  const attempt: AaveOrderAttempt =
+    state === AttemptState.Pending
+      ? pending
+      : { ...pending, state, payload: undefined };
+  standing.aave = { attempt };
   standing.pollResult = {
     lastExecutionTimestamp: 10,
     blockNumber: 12,
@@ -103,9 +118,10 @@ it("resets the schedule only when the Protector edits its rule", async () => {
   await register({ tx: "edited" });
   expect(standing.tx).toBe(ethers.utils.id("edited"));
   expect(standing.pollResult).toBeUndefined();
+  expect(standing.aave).toEqual({ attempt });
   expect(orders.size).toBe(2);
   expect(registry.write).toHaveBeenCalledTimes(2);
-});
+}
 
 it("tracks each configured Protector independently and keeps ordinary duplicate handling", async () => {
   const { context, register, registry } = fixture();
