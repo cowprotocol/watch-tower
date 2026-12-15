@@ -24,6 +24,7 @@ const params = {
   staticInput: "0x",
 };
 
+/** Creates an empty registry and a chain where only one Protector has an explicit `ACCEPT` entry. */
 function fixture() {
   const registry = {
     ownerOrders: new Map<string, Set<ConditionalOrder>>(),
@@ -41,6 +42,7 @@ function fixture() {
     }),
   } as unknown as ChainContext;
 
+  /** Sends a registration event to Watchtower. Reusing `tx` replays the same event. */
   async function register({
     address = emitter,
     protector = owner,
@@ -58,7 +60,7 @@ function fixture() {
   return { registry, context, register };
 }
 
-it("only accepts a direct rule from the configured emitter and an explicitly allowed Protector", async () => {
+it("accepts only a selected Protector registering directly through the configured ComposableCoW", async () => {
   const { context, register, registry } = fixture();
   await register({ address: owner });
   await register({ protector: emitter });
@@ -75,9 +77,9 @@ it("only accepts a direct rule from the configured emitter and an explicitly all
   ).toBe(false);
 });
 
-it("resets the schedule only when the Protector edits its rule", async () => {
+it("resets the poll schedule only for a new registration transaction", async () => {
   const { registry, register } = fixture();
-  // Another contract already registered a rule with the same parameters.
+  // The parameters match, but another contract emitted this registration. It must stay separate.
   const foreign = {
     params,
     composableCow: owner,
@@ -90,12 +92,15 @@ it("resets the schedule only when the Protector edits its rule", async () => {
   await register();
   expect(registry.write).toHaveBeenCalledTimes(1);
   const standing = [...orders].find((order) => order.composableCow === emitter);
-  if (!standing) throw new Error("Missing registered rule");
+  if (!standing) throw new Error("Missing Protector registration");
   expect(standing.orders).toEqual(new Map());
   standing.pollResult = {
     lastExecutionTimestamp: 10,
     blockNumber: 12,
-    result: { result: PollResultCode.TRY_NEXT_BLOCK, reason: "old rule" },
+    result: {
+      result: PollResultCode.TRY_NEXT_BLOCK,
+      reason: "previous registration",
+    },
   };
 
   await register();
@@ -107,7 +112,7 @@ it("resets the schedule only when the Protector edits its rule", async () => {
   expect(registry.write).toHaveBeenCalledTimes(2);
 });
 
-it("tracks each configured Protector independently and keeps ordinary duplicate handling", async () => {
+it("tracks two Protectors separately and ignores a duplicate order from another handler", async () => {
   const { context, register, registry } = fixture();
   Object.assign(context, { addresses: [owner, emitter] });
   await register();

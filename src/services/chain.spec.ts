@@ -125,6 +125,7 @@ describe("warm-up RPC bounds", () => {
 
 const owner = "0x1234567890abcdef1234567890abcdef12345678";
 const abi = ComposableCoW__factory.createInterface();
+/** Builds a `ConditionalOrderCreated` log for the given block and Protector. */
 function registration(blockNumber: number, protector = owner) {
   return {
     ...abi.encodeEventLog("ConditionalOrderCreated", [
@@ -166,6 +167,7 @@ it("checks owners after backfilling blocks 99 and 100 and replacing block 100", 
     const logs = jest
       .spyOn(provider, "getLogs")
       .mockResolvedValue([registration(100), registration(99)]);
+    // Without receipts, Watchtower saves block numbers without adding orders.
     const receipt = jest.fn().mockResolvedValue(null);
     provider.getTransactionReceipt = receipt;
     const checkpoints: number[] = [];
@@ -187,11 +189,13 @@ it("checks owners after backfilling blocks 99 and 100 and replacing block 100", 
       contract: { address: constants.AddressZero },
       aaveProtectionHandler: constants.AddressZero,
     });
+    // warmUp keeps running after startup. The test only needs the block listener to be ready.
     void context.warmUp();
     await new Promise((resolve) => setImmediate(resolve));
-    // Block 100 gets two checkpoints, one for the event and one for the end of the page.
+    // Block 100 contains an event and ends the page, so Watchtower saves it twice.
     expect(checkpoints).toEqual([99, 100, 100]);
 
+    // Both owners registered in the replacement block. Only the owner selected by `--only-owner` should appear in the registry.
     getBlock.mockResolvedValue(block(100, "new"));
     logs.mockResolvedValue([
       registration(100),

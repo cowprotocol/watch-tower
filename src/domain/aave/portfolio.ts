@@ -12,19 +12,21 @@ import { AaveInputError, AaveInputIssue } from "./outcome";
 
 const RESERVE_BATCH_SIZE = 8;
 
+/** The Protector's configuration, including the V4 Spoke and the collateral and debt tokens to check. */
 type ProtectorConfig = Awaited<
   ReturnType<AavePositionProtector["quoteInputs"]>
 >["config"];
 
-/** Several reserves can use the same token. Identify each by its ID. */
+/** The IDs of the V4 collateral and debt reserves. Several reserves can use the same token. */
 type ReservePair = {
   collateralId: BigNumber;
   debtId: BigNumber;
 };
 
-/** Both amounts use the oracle's currency. */
+/** One reserve's adjusted collateral and debt, both in the oracle's currency. */
 type ReserveValue = { adjustedCollateral: bigint; debt: bigint };
 
+/** Checks the reserve IDs and tokens, then returns the withdrawal limit and how many debt tokens one share represents. */
 async function pairLimits(
   spoke: AaveV4Spoke,
   config: ProtectorConfig,
@@ -46,12 +48,13 @@ async function pairLimits(
   )
     throw new AaveInputError(AaveInputIssue.ReservePairChanged);
 
-  // Each reserve can use a different Hub. Rounding can leave up to one debt share unpaid.
+  // The collateral and debt reserves can use different Hubs.
   const [liquidity, rounding] = await Promise.all([
     AaveV4Hub__factory.connect(collateral.hub, provider).getAssetLiquidity(
       collateral.assetId,
       at
     ),
+    // Rounding can leave one debt share unpaid. The Hub gives its value in debt token units.
     AaveV4Hub__factory.connect(debt.hub, provider).previewRestoreByShares(
       debt.assetId,
       1,
@@ -65,7 +68,7 @@ async function pairLimits(
   };
 }
 
-/** Count balances the trade leaves alone. If we sell ETH collateral, still count any ETH debt. */
+/** Calculates the value of the collateral and debt this repayment leaves unchanged in one reserve. */
 async function reserveValue(
   spoke: AaveV4Spoke,
   oracle: AaveV4Oracle,
@@ -80,6 +83,7 @@ async function reserveValue(
     borrower,
     at
   );
+  // If we sell ETH collateral, we still count any ETH debt. If we repay ETH debt, we still count any ETH collateral.
   const includeSupply = enabled && !pair.collateralId.eq(id);
   const includeDebt = borrowed && !pair.debtId.eq(id);
   const value = { adjustedCollateral: 0n, debt: 0n };
@@ -93,9 +97,9 @@ async function reserveValue(
   const price = oraclePrice.toBigInt();
   if (price <= 0n) throw new AaveInputError(AaveInputIssue.InvalidReservePrice);
 
-  // Round collateral down and debt up to avoid overstating account health.
+  // Rounding collateral down and debt up avoids overstating the health factor.
   if (includeSupply) {
-    // Use the current collateral factor because a withdrawal updates it.
+    // A withdrawal refreshes the collateral factor to the reserve's current value.
     const [supplied, { collateralFactor }] = await Promise.all([
       spoke.getUserSuppliedAssets(id, borrower, at),
       spoke.getDynamicReserveConfig(id, reserve.dynamicConfigKey, at),
@@ -110,7 +114,7 @@ async function reserveValue(
   return value;
 }
 
-/** V4 checks the whole account. Add up the untouched balances here. The repayment calculation handles the two balances that change. */
+/** Returns the V4 withdrawal and rounding limits, the selected reserve IDs and the totals for balances the trade leaves unchanged. */
 export async function portfolioLimits(
   protector: AavePositionProtector,
   config: ProtectorConfig,
@@ -134,8 +138,8 @@ export async function portfolioLimits(
   let otherAdjustedCollateral = 0n;
   let otherDebt = 0n;
 
-  // Check the deadline before each batch. A partial total could miss debt.
   const length = count.toNumber();
+  // Check the deadline before each batch of eight reserves. A partial total could miss debt.
   for (let start = 0; start < length; start += RESERVE_BATCH_SIZE) {
     if (Date.now() >= deadline)
       throw new AaveInputError(AaveInputIssue.PortfolioTimeout);

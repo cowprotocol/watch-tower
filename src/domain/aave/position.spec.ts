@@ -6,6 +6,7 @@ import { AaveVersion } from "./types";
 
 const target = ethers.utils.parseEther("2");
 
+/** Builds a test position with whole tokens and an oracle price of two debt tokens per collateral token. */
 function sizing(
   version: AaveVersion,
   {
@@ -63,8 +64,7 @@ it("keeps other collateral and debt when projecting a selected repayment", () =>
   });
   const buy = { sellAmount: 25n, buyAmount: 50n };
 
-  // Rounding leaves 104 in debt. With 208 in adjusted collateral, the health factor is exactly
-  // 2.
+  // After rounding, the borrower still owes 80 − 27 + 1 = 54 here. The health factor is 208 / (54 + 50) = 2.
   expect(position.validateBuy({ ...buy, principal: 27n })).toMatchObject({
     ok: true,
     projectedHealthFactor: target.toBigInt(),
@@ -73,7 +73,7 @@ it("keeps other collateral and debt when projecting a selected repayment", () =>
     code: QuoteError.PAIR_UNREACHABLE,
   });
 
-  // The borrower still owes 50 in other reserves.
+  // With only the other 50 left to repay, the health factor is 208 / 50 = 4.16.
   expect(position.validateBuy({ ...buy, principal: 80n })).toMatchObject({
     ok: true,
     projectedHealthFactor: ethers.utils.parseEther("4.16").toBigInt(),
@@ -84,6 +84,7 @@ it.each([AaveVersion.V3, AaveVersion.V4])(
   "checks lender cash, withdrawal liquidity and approval for rounding on V%s",
   (version) => {
     const buy = { principal: 30n, buyAmount: 30n, sellAmount: 15n };
+    /** Checks a BUY for 30 debt tokens against the supplied liquidity limits, with no withdrawal rounding buffer. */
     const assess = (limits: Parameters<typeof sizing>[1]) =>
       sizing(version, { collateralDebitBuffer: 0, ...limits }).validateBuy(buy);
     const capCode =
@@ -101,7 +102,7 @@ it.each([AaveVersion.V3, AaveVersion.V4])(
       code: capCode,
     });
 
-    // Rounding means we need approval for 26, even though we only withdraw 25.
+    /** Checks whether the allowance covers a withdrawal of 25 plus one extra unit for rounding. */
     const withApproval = (allowance: bigint) =>
       sizing(version, {
         flashLiquidity: 52n,
@@ -115,7 +116,7 @@ it.each([AaveVersion.V3, AaveVersion.V4])(
 
 it("accepts the V4 upper oracle bound and rejects a better price outside it", () => {
   const position = sizing(AaveVersion.V4);
-  // The upper limit is 25 × 2 × 1.04 = 52.
+  // At two debt tokens per collateral token, V4 accepts at most 25 × 2 × 1.04 = 52.
   const terms = { principal: 52n, buyAmount: 52n, sellAmount: 25n };
   expect(position.validateBuy(terms).ok).toBe(true);
   expect(position.validateBuy({ ...terms, buyAmount: 53n })).toMatchObject({
@@ -123,12 +124,24 @@ it("accepts the V4 upper oracle bound and rejects a better price outside it", ()
   });
 });
 
+it("reports the same price error for a BUY and a SELL after fees", () => {
+  const position = sizing(AaveVersion.V4, { collateralDebitBuffer: 0 });
+  // At a 4% discount, 25 collateral tokens must buy at least 48 debt tokens.
+  const buy = { principal: 47n, buyAmount: 47n, sellAmount: 25n };
+  const swap = { bought: 47n, sold: 24n, fee: 1n };
+  const error = position.validateBuy(buy);
+  expect(error).toMatchObject({ ok: false, code: QuoteError.BELOW_ORACLE });
+  expect(position.priceBuyFromSell(50n, 50n, swap)).toEqual(error);
+});
+
 it("sizes a repayment only when the account needs protection", () => {
   expect(() => sizing(AaveVersion.V3).planRepayment()).toThrow(
     AaveInputIssue.TargetAlreadyMet
   );
+  /** Estimates the repayment at the given flash loan fee with 7 units of debt in other reserves. */
   const repay = (flashLoanFeeBps: number) =>
     sizing(AaveVersion.V4, { otherDebt: 7n, flashLoanFeeBps }).planRepayment();
+  // At 5 basis points the estimated sale rounds up from 7 to 8 tokens, increasing the repayment by one token.
   expect(repay(0)).toBe(15n);
   expect(repay(5)).toBe(16n);
   expect(

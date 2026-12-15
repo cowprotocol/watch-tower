@@ -1,7 +1,7 @@
 import { OrderBookApiError } from "@cowprotocol/sdk-order-book";
 import { TimeoutError } from "../../utils/timeout";
 
-/** Poll results are public. Use these messages instead of raw RPC errors. */
+/** Messages Watchtower can show when it cannot read an Aave position or prepare a repayment. */
 export enum AaveInputIssue {
   UnverifiedDeployment = "Missing verified Aave deployment",
   CodeMismatch = "Aave Protector code differs from the verified deployment",
@@ -20,14 +20,16 @@ export enum AaveInputIssue {
   InconsistentQuote = "CoW returned an inconsistent flash-loan quote",
 }
 
+/** An error with a public explanation of why Watchtower couldn't prepare the repayment. */
 export class AaveInputError extends Error {
+  /** Uses the selected AaveInputIssue as the error message. */
   constructor(readonly issue: AaveInputIssue) {
     super(issue);
     this.name = "AaveInputError";
   }
 }
 
-/** Public errors must never include signed requests or raw RPC replies. */
+/** Returns a public error message. For Orderbook errors it includes only the HTTP status because the response can contain a signed order. */
 export function aaveErrorReason(error: unknown) {
   if (error instanceof AaveInputError || error instanceof TimeoutError)
     return error.message;
@@ -36,7 +38,7 @@ export function aaveErrorReason(error: unknown) {
   return "Aave request failed";
 }
 
-/** The error code tells the caller whether to try another amount or price. */
+/** Codes for failed repayment checks, such as insufficient liquidity or a price outside the borrower's limits. */
 export enum QuoteError {
   LOAN_UNAVAILABLE = "LOAN_UNAVAILABLE",
   PAIR_UNREACHABLE = "PAIR_UNREACHABLE",
@@ -64,6 +66,7 @@ const reasons: Record<QuoteError, string> = {
   INVALID_PREVIEW: "Aave signed order does not match the quote",
 };
 
+/** Returns a failed quote with an error code and the reason to show the operator. */
 export function quoteFailure(code: QuoteError, reason: string = reasons[code]) {
   return { ok: false as const, code, reason };
 }
