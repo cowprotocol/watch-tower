@@ -1,4 +1,4 @@
-/** Poll results are public. Use these messages instead of raw RPC errors. */
+/** Messages Watchtower can show when it cannot read an Aave position or prepare a repayment. */
 export enum AaveInputIssue {
   UnverifiedDeployment = "Missing verified Aave deployment",
   CodeMismatch = "Aave Protector code differs from the verified deployment",
@@ -15,14 +15,16 @@ export enum AaveInputIssue {
   UnreachableTarget = "Aave target health factor is unreachable even at the Aave oracle price",
 }
 
+/** An error with a public explanation of why Watchtower couldn't prepare the repayment. */
 export class AaveInputError extends Error {
+  /** Uses the selected AaveInputIssue as the error message. */
   constructor(readonly issue: AaveInputIssue) {
     super(issue);
     this.name = "AaveInputError";
   }
 }
 
-/** The error code tells the caller whether to try another amount or price. */
+/** Codes for failed repayment checks, such as insufficient liquidity or a price outside the borrower's limits. */
 export enum QuoteError {
   LOAN_UNAVAILABLE = "LOAN_UNAVAILABLE",
   PAIR_UNREACHABLE = "PAIR_UNREACHABLE",
@@ -43,6 +45,7 @@ const reasons: Record<QuoteError, string> = {
   TARGET_MISSED: "quote projects a health factor below the target",
 };
 
+/** Returns a failed quote with an error code and the reason to show the operator. */
 export function quoteFailure(code: QuoteError, reason: string = reasons[code]) {
   return { ok: false as const, code, reason };
 }

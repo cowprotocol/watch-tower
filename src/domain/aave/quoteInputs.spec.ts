@@ -12,8 +12,7 @@ import { readAaveQuoteInputs } from "./market";
 import { AaveInputIssue } from "./outcome";
 import { AaveVersion } from "./types";
 
-// These bytes come from `IAavePositionProtector` at composable-cow `3150e2e`. Keeping them fixed
-// catches changes in field order.
+// This reply from IAavePositionProtector at composable-cow 3150e2e catches field order changes that our own encoder would hide.
 const words =
   "0 1 713fb300 2 e92596fd6290000 3 10a741a462780000 c8 8f0d180 20d0 75bcd15 eb5e06245ea0000 0 2 174876e800 12 5f5e100 6 1 5".split(
     " "
@@ -45,12 +44,17 @@ it("decodes a healthy V3 position from the Solidity bytes with just one RPC call
   });
 });
 
+/** Pads a test number with leading zeros to make a 20-byte address. */
 const address = (value: number) =>
   ethers.utils.hexZeroPad(ethers.utils.hexlify(value), 20);
 const signedCode = "0x6000";
 const BLOCK = 123;
 
-function marketReader(version: AaveVersion, reserveCount = 3) {
+/** Creates a test reader for V3 or V4 with a mock provider that checks the block on every contract call. */
+function marketReader(
+  version: AaveVersion,
+  { reserveCount = 3, collateralSupply = 63, flashLoans = true } = {}
+) {
   const statuses = jest.fn((id: ethers.BigNumber) => [!id.eq(1), !id.isZero()]);
   const provider = new ethers.providers.StaticJsonRpcProvider(undefined, 1);
   const protector = AavePositionProtector__factory.connect(
@@ -81,12 +85,13 @@ function marketReader(version: AaveVersion, reserveCount = 3) {
   const token = new ethers.utils.Interface(erc20Abi);
   let failV4 = false;
 
-  // Fail if the code calls the wrong contract, method or block.
+  /** A mock contract method that takes decoded arguments and returns the values to encode. */
   type Reply = (args: ethers.utils.Result) => unknown[];
   const contracts = new Map<
     string,
     { abi: ethers.utils.Interface; replies: Record<string, Reply> }
   >();
+  /** Registers the ABI and mock methods for one contract address. */
   function serve(
     at: string,
     abi: ethers.utils.Interface,
@@ -105,11 +110,11 @@ function marketReader(version: AaveVersion, reserveCount = 3) {
     debtReserveId: () => [1],
   });
 
-  // Freeze the reserve but leave flash loans enabled.
+  // A freeze alone does not disable flash loans.
   const reserve = {
     active: 1n << 56n,
     frozen: 1n << 57n,
-    flashEnabled: 1n << 63n,
+    flashEnabled: flashLoans ? 1n << 63n : 0n,
   };
   serve(lender, pool, {
     getConfiguration: () => [
@@ -123,8 +128,10 @@ function marketReader(version: AaveVersion, reserveCount = 3) {
     serve(asset, token, { balanceOf: () => [70] });
 
   if (version === AaveVersion.V3) {
+    const collateralAToken = address(11);
+    serve(collateralAToken, token, { totalSupply: () => [collateralSupply] });
     serve(market, pool, {
-      getReserveAToken: () => [vault],
+      getReserveAToken: () => [collateralAToken],
       getVirtualUnderlyingBalance: () => [51],
       getReserveNormalizedVariableDebt: () => [12n * 10n ** 26n],
     });
@@ -186,7 +193,7 @@ function marketReader(version: AaveVersion, reserveCount = 3) {
   };
 }
 
-it("uses the lender's flash liquidity and the position Pool's withdrawal liquidity and debt index", async () => {
+it("reads the loan limit from the lender and the withdrawal limit and debt index from the borrower's V3 Pool", async () => {
   const reader = marketReader(AaveVersion.V3);
   expect((await reader.load()).limits).toMatchObject({
     flashLiquidity: 63n,
@@ -196,9 +203,26 @@ it("uses the lender's flash liquidity and the position Pool's withdrawal liquidi
   expect(reader.code).toHaveBeenCalledWith(address(4), BLOCK);
 });
 
+it("keeps V3 withdrawals available when the lender disables flash loans", async () => {
+  const reader = marketReader(AaveVersion.V3, { flashLoans: false });
+  expect((await reader.load()).limits).toMatchObject({
+    flashLiquidity: 0n,
+    collateralLiquidity: 51n,
+  });
+});
+
+it("caps each V3 withdrawal and flash loan at its own aToken supply", async () => {
+  const reader = marketReader(AaveVersion.V3, { collateralSupply: 40 });
+  expect((await reader.load()).limits).toMatchObject({
+    flashLiquidity: 63n,
+    collateralLiquidity: 40n,
+  });
+});
+
 it("values all V4 positions with refreshed collateral factors and reads each selected asset's Hub", async () => {
   const reader = marketReader(AaveVersion.V4);
   const inputs = await reader.load();
+  // Each base unit is worth 300 / 100 = 3. Collateral rounds down from 101 × 3 × 75% to 227. Debt is 29 × 3 = 87.
   expect(inputs.portfolio).toEqual({
     collateralReserveId: "0",
     debtReserveId: "1",
@@ -226,7 +250,7 @@ it("rejects missing V4 reserve IDs and unverified Protector code", async () => {
 });
 
 it("stops before the ninth V4 reserve when the first batch uses up the deadline", async () => {
-  const reader = marketReader(AaveVersion.V4, 9);
+  const reader = marketReader(AaveVersion.V4, { reserveCount: 9 });
   const clock = jest
     .spyOn(Date, "now")
     .mockImplementation(() =>

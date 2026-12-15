@@ -156,6 +156,7 @@ describe("stored order owner filters", () => {
     [storedOwner, configuredOwner],
   ])("checks only %s when the registry uses %s", async (selected, owner) => {
     const params = { handler: "0xhandler", salt: "0xsalt", staticInput: "0x" };
+    /** Creates a fresh set containing one conditional order for the test owner. */
     const order = () => new Set([{ id: "0xid", tx: "0xtx", params }]);
     const ownerOrders = new Map([
       [owner, order()],
@@ -167,6 +168,7 @@ describe("stored order owner filters", () => {
     });
     const preFilter = jest.fn(
       (input: Parameters<FilterPolicy["preFilter"]>[0]) => {
+        // The real policy must accept the owner. Returning SKIP keeps this test offline.
         expect(policy.preFilter(input)).toBe(FilterAction.ACCEPT);
         return FilterAction.SKIP;
       }
