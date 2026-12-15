@@ -15,8 +15,21 @@ const QUOTE_TO_FILL_HF_MARGIN = 10n ** 15n; // Aim 0.001 above the target health
 /** `balance` counts base units. `unit` is the number per whole token, and `price` is the oracle price per token. */
 type Asset = { balance: bigint; unit: bigint; price: bigint };
 
+export function loanRepayment(principal: bigint, feeBps: bigint) {
+  // Round the fee up. At 5 basis points, borrowing 10,001 means repaying 10,007.
+  return principal + ceilDiv(principal * feeBps, BPS);
+}
+
 /** Only `principal` reduces debt. `buyAmount` includes the loan fee. `sellAmount` includes the trading fee. */
 type BuyTerms = { principal: bigint; buyAmount: bigint; sellAmount: bigint };
+/** The quoted sale excludes the fixed fee in collateral. */
+type QuotedSwap = { bought: bigint; sold: bigint; fee: bigint };
+
+/** Round up the swap cost before adding the fixed fee. */
+function sellCostForBuy(buy: bigint, swap: QuotedSwap) {
+  return ceilDiv(buy * swap.sold, swap.bought) + swap.fee;
+}
+
 export class AavePosition {
   private readonly collateral: Asset;
   private readonly debt: Asset;
@@ -138,6 +151,11 @@ export class AavePosition {
     );
   }
 
+  /** Include the trading fee in the SELL limit. */
+  sellBudget(buy: bigint) {
+    return min(this.oracleSaleLimit(buy), this.saleLimit);
+  }
+
   planRepayment() {
     const { collateral, priceAfterDiscountBps, saleLimit } = this;
     const debtValue = this.remainingDebtValue(0n);
@@ -236,5 +254,57 @@ export class AavePosition {
       estimatedCollateralDebit,
       projectedHealthFactor,
     } as const;
+  }
+
+  /** Check the SELL price with fees, then check the BUY we would actually submit. */
+  priceBuyFromSell(principal: bigint, buyAmount: bigint, swap: QuotedSwap) {
+    const failure = this.oraclePriceFailure(swap.bought, swap.sold + swap.fee);
+    if (failure) return failure;
+    if (swap.bought < buyAmount)
+      return quoteFailure(QuoteError.INSUFFICIENT_PROCEEDS);
+
+    const sellAmount = sellCostForBuy(buyAmount, swap);
+    const checks = this.validateBuy({ principal, buyAmount, sellAmount });
+    return checks.ok ? { ...checks, sellAmount } : checks;
+  }
+
+  private affordablePrincipal(swap: QuotedSwap) {
+    const available = this.saleLimit - swap.fee;
+    if (available <= 0n) return 0n;
+
+    const proceeds = (available * swap.bought) / swap.sold;
+    // Set aside the loan fee before counting how much debt we can repay.
+    const rate = BPS + this.flashLoanFeeBps;
+    return min(this.principalLimit, (proceeds * BPS) / rate);
+  }
+
+  /** Use the quoted rate and keep the fee fixed as the amount changes. */
+  findRepaymentForQuote(swap: QuotedSwap) {
+    const limit = this.affordablePrincipal(swap);
+    if (!limit) return;
+
+    const projectedHealth = (principal: bigint) => {
+      const buyAmount = loanRepayment(principal, this.flashLoanFeeBps);
+      const sellAmount = sellCostForBuy(buyAmount, swap);
+      const result = this.validateBuy({ principal, buyAmount, sellAmount });
+      return result.ok ? result.projectedHealthFactor : undefined;
+    };
+
+    const atLimit = projectedHealth(limit);
+    if (atLimit === undefined) return;
+
+    // If the largest repayment reaches the target but misses the extra 0.001, use it anyway.
+    const goal = this.target + QUOTE_TO_FILL_HF_MARGIN;
+    if (atLimit < goal) return limit;
+
+    // Look for the smallest repayment that still reaches the extra margin after rounding.
+    let low = 1n;
+    let high = limit;
+    while (low < high) {
+      const mid = (low + high) / 2n;
+      if ((projectedHealth(mid) ?? 0n) >= goal) high = mid;
+      else low = mid + 1n;
+    }
+    return low;
   }
 }

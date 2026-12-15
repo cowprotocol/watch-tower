@@ -1,3 +1,6 @@
+import { OrderBookApiError } from "@cowprotocol/sdk-order-book";
+import { TimeoutError } from "../../utils/timeout";
+
 /** Poll results are public. Use these messages instead of raw RPC errors. */
 export enum AaveInputIssue {
   UnverifiedDeployment = "Missing verified Aave deployment",
@@ -13,6 +16,8 @@ export enum AaveInputIssue {
   TargetAlreadyMet = "The latest Aave collateral factor already meets the target. Refresh the position collateral configuration before selling.",
   InsufficientCollateral = "Aave collateral approval or supply cannot cover the target",
   UnreachableTarget = "Aave target health factor is unreachable even at the Aave oracle price",
+  QuoteTimeout = "Aave flash-loan quote budget elapsed",
+  InconsistentQuote = "CoW returned an inconsistent flash-loan quote",
 }
 
 export class AaveInputError extends Error {
@@ -20,6 +25,15 @@ export class AaveInputError extends Error {
     super(issue);
     this.name = "AaveInputError";
   }
+}
+
+/** Public errors must never include signed requests or raw RPC replies. */
+export function aaveErrorReason(error: unknown) {
+  if (error instanceof AaveInputError || error instanceof TimeoutError)
+    return error.message;
+  if (error instanceof OrderBookApiError)
+    return `Orderbook HTTP ${error.response.status}`;
+  return "Aave request failed";
 }
 
 /** The error code tells the caller whether to try another amount or price. */
@@ -30,6 +44,9 @@ export enum QuoteError {
   BELOW_ORACLE = "BELOW_ORACLE",
   COLLATERAL_BUDGET = "COLLATERAL_BUDGET",
   TARGET_MISSED = "TARGET_MISSED",
+  INSUFFICIENT_PROCEEDS = "INSUFFICIENT_PROCEEDS",
+  QUOTE_UNAVAILABLE = "QUOTE_UNAVAILABLE",
+  INVALID_PREVIEW = "INVALID_PREVIEW",
 }
 
 const reasons: Record<QuoteError, string> = {
@@ -41,6 +58,10 @@ const reasons: Record<QuoteError, string> = {
   BELOW_ORACLE: "quote is below the Aave oracle price after fees",
   COLLATERAL_BUDGET: "quote exceeds the Aave collateral budget after fees",
   TARGET_MISSED: "quote projects a health factor below the target",
+  INSUFFICIENT_PROCEEDS:
+    "SELL quote cannot cover the flash loan and premium within the collateral budget",
+  QUOTE_UNAVAILABLE: "No usable quote for the selected repayment",
+  INVALID_PREVIEW: "Aave signed order does not match the quote",
 };
 
 export function quoteFailure(code: QuoteError, reason: string = reasons[code]) {
