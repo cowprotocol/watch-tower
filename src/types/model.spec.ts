@@ -1,3 +1,5 @@
+import { recoverOrder } from "../domain/aave/recovery";
+import { GPv2Settlement__factory } from "./generated";
 import { pendingAttempt } from "../domain/aave/fixtures/attempt";
 import { AttemptState } from "../domain/aave/types";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -305,6 +307,43 @@ describe("Registry persistence", () => {
       terms: { partial: true },
     });
     expect(rule.aave?.attempt).not.toHaveProperty("payload");
+  });
+
+  it("checks Settlement before resending a pending partial order after a restart", async () => {
+    const pending = pendingAttempt(attempt.uid, validTo, true);
+    await storePendingOrder(pending);
+    const restored = await load();
+    const [rule] = [...(restored.ownerOrders.get(owner) ?? [])];
+    const provider = new providers.StaticJsonRpcProvider();
+    const abi = GPv2Settlement__factory.createInterface();
+    jest
+      .spyOn(provider, "call")
+      .mockResolvedValue(abi.encodeFunctionResult("filledAmount", [1]));
+    const orderBookApi = { getOrder: jest.fn(), sendOrder: jest.fn() };
+    await recoverOrder({
+      context: {
+        chainId: 1,
+        registry: restored,
+        provider,
+        orderBookApi,
+      } as never,
+      owner,
+      rule,
+      blockNumber: 43,
+      blockTimestamp: NOW,
+      deadline: Infinity,
+      computeUid: jest.fn(),
+      metricLabels: [],
+      readInputs: jest.fn(),
+    });
+    expect(rule.aave?.attempt).toMatchObject({
+      uid: pending.uid,
+      state: AttemptState.Accepted,
+      terms: pending.terms,
+    });
+    expect(rule.aave?.attempt).not.toHaveProperty("payload");
+    expect(orderBookApi.getOrder).not.toHaveBeenCalled();
+    expect(orderBookApi.sendOrder).not.toHaveBeenCalled();
   });
 
   it("rejects incomplete private retry data on startup", async () => {

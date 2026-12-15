@@ -53,4 +53,6 @@ export type AaveOrderAttempt =
 
 export type AaveRuleState = {
   attempt?: AaveOrderAttempt;
+  /** Keep the last missed order ID so we can spot two misses in a row while protection is still needed. */
+  previousMiss?: string;
 };

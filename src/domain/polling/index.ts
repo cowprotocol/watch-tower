@@ -27,6 +27,7 @@ import { ChainContext } from "../../services";
 import { ConditionalOrder, OrderStatus } from "../../types";
 
 import {
+  GPV2SETTLEMENT,
   LoggerWithMethods,
   formatStatus,
   getLogger,
@@ -37,8 +38,6 @@ import {
 } from "../../utils";
 import { badOrder, policy } from "./filtering";
 import { pollConditionalOrder } from "./poll";
-
-const GPV2SETTLEMENT = "0x9008D19f58AAbD9eD0D60971565AA8510560ab41";
 
 const HANDLED_RESULT_CODES = [
   PollResultCode.SUCCESS,

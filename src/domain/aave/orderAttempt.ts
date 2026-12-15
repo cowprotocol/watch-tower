@@ -1,5 +1,10 @@
 import { PollResultCode, PollResultErrors } from "@cowprotocol/sdk-composable";
-import { OrderBookApiError, OrderPostError } from "@cowprotocol/sdk-order-book";
+import {
+  OrderBookApiError,
+  type OrderCreation,
+  OrderPostError,
+  OrderStatus,
+} from "@cowprotocol/sdk-order-book";
 import { constants as http } from "node:http2";
 
 import type { ChainContext } from "../../services";
@@ -32,7 +37,7 @@ type AttemptPoll = {
   metricLabels?: string[];
   context: {
     registry: Pick<ChainContext["registry"], "write">;
-    orderBookApi: Pick<ChainContext["orderBookApi"], "sendOrder">;
+    orderBookApi: Pick<ChainContext["orderBookApi"], "sendOrder" | "getOrder">;
   };
 };
 
@@ -52,6 +57,11 @@ const REQUOTE_ERRORS = new Set([
 
 export function retry(reason: string): PollResultErrors {
   return { result: PollResultCode.TRY_NEXT_BLOCK, reason };
+}
+
+/** Stop polling this rule unless a later check asks us to try again. */
+export function stop(reason: string): PollResultErrors {
+  return { result: PollResultCode.DONT_TRY_AGAIN, reason };
 }
 
 /** Use Unix seconds for the next poll. */
@@ -93,11 +103,17 @@ export function recordOutcome(
   aave.attempt = { uid, validTo, terms, fromBlock, state };
 }
 
+enum Submission {
+  First,
+  Resend,
+}
+
 /** If the reply is unclear, keep the original ID for the next lookup. */
 async function postSavedOrder(
   { context, blockTimestamp, metricLabels: labels, deadline }: AttemptPoll,
   aave: AaveRuleState,
-  attempt: PendingAttempt
+  attempt: PendingAttempt,
+  kind: Submission
 ): Promise<PollResultErrors> {
   const { uid, validTo, payload } = attempt;
   /** Never put a signed request in metric labels. */
@@ -107,7 +123,7 @@ async function postSavedOrder(
   }
 
   if (!canPost(validTo, blockTimestamp, deadline)) {
-    delete aave.attempt;
+    if (kind === Submission.First) delete aave.attempt;
     return retry(
       "Aave order validity or polling deadline elapsed before submission"
     );
@@ -158,6 +174,13 @@ async function postSavedOrder(
     )
       return retry(reason);
 
+    // A rejected retry tells us nothing about the first submission.
+    if (kind === Submission.Resend) {
+      recordOutcome(aave, attempt, AttemptState.LookupOnly);
+      await context.registry.write();
+      return retry(`Aave resend rejected. Keep looking up ${uid}: ${detail}`);
+    }
+
     delete aave.attempt;
     return type && REQUOTE_ERRORS.has(type)
       ? retryAt(
@@ -191,5 +214,71 @@ export async function submitOrder(
     delete aave.attempt;
     return retry("Aave registration changed before submission");
   }
-  return postSavedOrder(poll, aave, attempt);
+  return postSavedOrder(poll, aave, attempt, Submission.First);
+}
+
+/** A 404 lets us retry only the original signed request, after we check it again. */
+export async function pollTrackedOrder(
+  poll: AttemptPoll,
+  canResend: (payload: OrderCreation) => Promise<boolean>
+): Promise<PollResultErrors> {
+  const { context, rule, blockTimestamp, metricLabels, deadline } = poll;
+  const aave = rule.aave;
+  if (!aave?.attempt) return retry("No saved order to recover");
+  const attempt = aave.attempt;
+  const { uid, validTo } = attempt;
+  const trackingUntil = validTo + ORDER_STATUS_GRACE_SECONDS;
+
+  // Use block time to stop tracking. The local clock may be ahead.
+  if (blockTimestamp >= trackingUntil)
+    return stop(`Aave order ${uid} tracking window elapsed`);
+  const now = orderBookTime(blockTimestamp);
+  if (attempt.state === AttemptState.Accepted && now < validTo)
+    return retryAt(validTo, `Aave protection order ${uid} accepted`);
+
+  const timeout = remainingRequestTime(deadline, AAVE_REQUEST_TIMEOUT_MS);
+  if (timeout <= 0) return retry(`Aave order ${uid} lookup budget elapsed`);
+  try {
+    const order = await withTimeout(
+      context.orderBookApi.getOrder(uid, SINGLE_ORDERBOOK_ATTEMPT),
+      timeout,
+      "Aave getOrder"
+    );
+    if (!matchesUid(uid, order.uid))
+      return retry(`Aave orderbook returned a different UID for ${uid}`);
+    if (!Object.values(OrderStatus).includes(order.status))
+      return retry(`Aave order ${uid} has an unknown Orderbook status`);
+
+    recordOutcome(aave, attempt, AttemptState.Accepted, metricLabels);
+    const reason = `Aave protection order ${uid} ${order.status}`;
+    if (
+      order.status === OrderStatus.FULFILLED ||
+      order.status === OrderStatus.CANCELLED
+    )
+      return stop(reason);
+
+    // The Orderbook may show expiry before it records a fill.
+    return now < validTo ? retryAt(validTo, reason) : retry(reason);
+  } catch (error) {
+    if (
+      !(error instanceof OrderBookApiError) ||
+      error.response.status !== http.HTTP_STATUS_NOT_FOUND
+    ) {
+      const cooldown = retryAfterEpoch(error, blockTimestamp, trackingUntil);
+      const reason = `Aave order ${uid} lookup failed: ${aaveErrorReason(
+        error
+      )}`;
+      return cooldown === undefined ? retry(reason) : retryAt(cooldown, reason);
+    }
+  }
+
+  // The Orderbook may still be indexing the order. Recheck the rule and position first.
+  if (
+    attempt.state !== AttemptState.Pending ||
+    !canPost(validTo, blockTimestamp, deadline) ||
+    !(await canResend(attempt.payload))
+  )
+    return retry(`Aave order ${uid} is not visible yet`);
+
+  return postSavedOrder(poll, aave, attempt, Submission.Resend);
 }
