@@ -15,7 +15,8 @@ import { encodeProtectionQuote } from "./preview";
 import { quoteAaveProtection } from "./quote";
 import { AavePosition, loanRepayment } from "./position";
 import { QuoteError } from "./outcome";
-import { AaveVersion } from "./types";
+import { AaveVersion, AttemptState } from "./types";
+import { savedTermsFit } from "./savedOrder";
 
 const { hexZeroPad, id, parseEther, parseUnits } = ethers.utils;
 const protector = hexZeroPad("0x01", 20);
@@ -585,6 +586,37 @@ it("skips the optional quote if the first used most of its budget", async () => 
   } finally {
     clock.mockRestore();
   }
+});
+
+it("keeps signed terms valid at the original target but rejects the same new quote", async () => {
+  const inputs = snapshot({
+    config: { targetHF: wei("1.200000001692307692") },
+  });
+  const principal = 27_000_000n;
+  inputs.limits.flashLiquidity = principal;
+  const sellAmount = wei("0.027142857");
+  const buyAmount = loanRepayment(principal, 5n);
+  const api = buyBook(() => sellAmount);
+  expect(await quote(api, inputs)).toMatchObject({
+    ok: false,
+    code: QuoteError.TARGET_MISSED,
+  });
+  expect(
+    savedTermsFit(inputs, {
+      uid: "old",
+      fromBlock: 100,
+      validTo: expiry,
+      state: AttemptState.Accepted,
+      terms: {
+        position: { borrower: protector, market, version: AaveVersion.V3 },
+        sellToken: collateral,
+        buyToken: debt,
+        principal: String(principal),
+        sellAmount: String(sellAmount),
+        buyAmount: String(buyAmount),
+      },
+    })
+  ).toBe(true);
 });
 
 it("prices a V4 refresh even when one unit of collateral costs many debt units", async () => {
