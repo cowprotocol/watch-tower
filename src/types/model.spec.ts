@@ -1,3 +1,14 @@
+import { pendingAttempt } from "../domain/aave/fixtures/attempt";
+import { AttemptState } from "../domain/aave/types";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Level } from "level";
+import { setGlobalAdapter } from "@cowprotocol/cow-sdk";
+import { ConditionalOrder as SdkOrder } from "@cowprotocol/sdk-composable";
+import { EthersV5Adapter } from "@cowprotocol/sdk-ethers-v5-adapter";
+import { constants, providers } from "ethers";
+
 import {
   ConditionalOrder,
   OrderStatus,
@@ -11,10 +22,7 @@ import { initLogging } from "../utils";
 
 initLogging({});
 
-/**
- * Build a GPv2 order uid: `keccak256(orderDigest) || owner || validTo`,
- * i.e. 32 bytes of digest, 20 bytes of owner and 4 bytes of `validTo`.
- */
+/** Builds a GPv2 order ID from a 32-byte digest, a 20-byte owner and a 4-byte expiry. */
 const orderUid = (validTo: number, digestByte = "aa"): string =>
   "0x" +
   digestByte.repeat(32) +
@@ -22,6 +30,16 @@ const orderUid = (validTo: number, digestByte = "aa"): string =>
   validTo.toString(16).padStart(8, "0");
 
 const NOW = 1_784_857_003;
+
+/** Creates a conditional order with the supplied order IDs marked as submitted. */
+const conditionalOrder = (orders: string[]): ConditionalOrder => ({
+  id: "0x01",
+  tx: "0x02",
+  proof: null,
+  composableCow: "0x03",
+  params: { handler: "0x04", salt: "0x05", staticInput: "0x" },
+  orders: new Map(orders.map((uid) => [uid, OrderStatus.SUBMITTED])),
+});
 
 describe("pruneExpiredOrders", () => {
   const ordersWith = (uids: string[]): Map<OrderUid, OrderStatus> =>
@@ -75,15 +93,6 @@ describe("pruneExpiredOrders", () => {
 });
 
 describe("Registry.prune", () => {
-  const conditionalOrder = (orders: string[]): ConditionalOrder =>
-    ({
-      id: "0x01",
-      tx: "0x02",
-      proof: null,
-      composableCow: "0x03",
-      orders: new Map(orders.map((uid) => [uid, OrderStatus.SUBMITTED])),
-    } as unknown as ConditionalOrder);
-
   const registryWith = (owners: ConditionalOrder[][]): Registry =>
     new Registry(
       new Map(
@@ -111,39 +120,29 @@ describe("Registry.prune", () => {
   });
 });
 
-describe("Registry.write", () => {
-  type FakeBatch = {
-    put: jest.Mock;
-    del: jest.Mock;
-    write: jest.Mock;
-  };
+describe("Registry persistence", () => {
+  let directory: string;
+  let db: Level<string, string>;
+  let storage: DBService;
 
-  const fakeBatch = (): FakeBatch => {
-    const batch: FakeBatch = {
-      put: jest.fn(() => batch),
-      del: jest.fn(() => batch),
-      write: jest.fn(async () => undefined),
-    };
-    return batch;
-  };
+  beforeEach(async () => {
+    directory = await mkdtemp(join(tmpdir(), "watchtower-registry-"));
+    db = new Level(directory, { valueEncoding: "json" });
+    storage = { getDB: () => db } as unknown as DBService;
+    await db.open();
+  });
+
+  afterEach(async () => {
+    await db.close();
+    await rm(directory, { recursive: true, force: true });
+  });
 
   // `write()` is called on every CHUNK_SIZE orders, so it must stay cheap.
   // Pruning is a whole-registry scan and belongs to the once-per-block caller.
   it("does not prune, leaving that to the once-per-block caller", async () => {
-    const batch = fakeBatch();
-    const storage = {
-      getDB: () => ({ batch: () => batch }),
-    } as unknown as DBService;
-
     const expired = orderUid(NOW - 1, "44");
     const live = orderUid(NOW + 600, "55");
-    const order = {
-      orders: new Map([
-        [expired, OrderStatus.SUBMITTED],
-        [live, OrderStatus.SUBMITTED],
-      ]),
-    } as unknown as ConditionalOrder;
-
+    const order = conditionalOrder([expired, live]);
     const registry = new Registry(
       new Map([["0xowner", new Set([order])]]) as OrdersPerOwner,
       storage,
@@ -155,5 +154,177 @@ describe("Registry.write", () => {
     await registry.write();
 
     expect([...order.orders.keys()]).toEqual([expired, live]);
+  });
+
+  const key = "CONDITIONAL_ORDER_REGISTRY_1";
+  const load = () => Registry.load(storage, "1", 1);
+  const dump = () => Registry.dump(storage, "1");
+
+  it("loads and dumps an empty registry for a new database", async () => {
+    expect((await load()).numOrders).toBe(0);
+    expect(JSON.parse(await dump())).toEqual({
+      dataType: "Map",
+      value: [],
+    });
+  });
+
+  it("propagates a database read failure from load and dump", async () => {
+    await db.close();
+
+    await expect(load()).rejects.toMatchObject({
+      code: "LEVEL_DATABASE_NOT_OPEN",
+    });
+    await expect(dump()).rejects.toMatchObject({
+      code: "LEVEL_DATABASE_NOT_OPEN",
+    });
+  });
+
+  it("restores and migrates an order from a pre-versioned database backup", async () => {
+    setGlobalAdapter(
+      new EthersV5Adapter({ provider: new providers.StaticJsonRpcProvider() })
+    );
+    const owner = constants.AddressZero;
+    const params = {
+      handler: owner,
+      salt: constants.HashZero,
+      staticInput: "0x",
+    };
+    const legacy = {
+      ...conditionalOrder([]),
+      id: undefined,
+      params,
+      orders: { dataType: "Map", value: [] },
+    };
+    const backup = {
+      dataType: "Map",
+      value: [[owner, { dataType: "Set", value: [legacy] }]],
+    };
+    await db.put(key, JSON.stringify(backup));
+
+    const registry = await load();
+    const id = SdkOrder.leafToId(params);
+    expect(registry.ownerOrders.get(owner)).toEqual(
+      new Set([{ ...legacy, id, orders: new Map() }])
+    );
+    expect(await dump()).toContain(id);
+    await registry.write();
+    expect(await db.get("CONDITIONAL_ORDER_REGISTRY_VERSION_1")).toBe("2");
+  });
+
+  it.each([
+    ["checkpoint", "LAST_PROCESSED_BLOCK_1", JSON.stringify({ number: 42 })],
+    ["version", "CONDITIONAL_ORDER_REGISTRY_VERSION_1", "2"],
+  ])(
+    "rejects a saved %s without orders in load and dump",
+    async (_, key, value) => {
+      await db.put(key, value);
+
+      await expect(load()).rejects.toThrow("Missing order registry");
+      await expect(dump()).rejects.toThrow("Missing order registry");
+    }
+  );
+
+  it.each([
+    ["LAST_NOTIFIED_ERROR_1", "invalid", "Invalid last notified error"],
+    ["LAST_PROCESSED_BLOCK_1", "{}", "Invalid saved block"],
+  ])("rejects invalid %s", async (key, value, error) => {
+    const registry = await load();
+    await registry.write();
+    await db.put(key, value);
+    await expect(load()).rejects.toThrow(error);
+  });
+  const owner = "0xowner";
+  const payloadKey = "AAVE_ORDER_PAYLOADS_1";
+  const validTo = NOW + 600;
+
+  const attempt = pendingAttempt(orderUid(validTo), validTo);
+  /** Saves a pending order and block 42 together, then returns the registry and the conditional order. */
+  async function storePendingOrder(pending = attempt) {
+    const order = conditionalOrder([]);
+    order.aave = { attempt: pending };
+    const registry = await load();
+    registry.ownerOrders.set(owner, new Set([order]));
+    registry.lastProcessedBlock = { number: 42, timestamp: NOW, hash: "0x42" };
+    await registry.write();
+    return { registry, order };
+  }
+
+  it("restores a pending order and its checkpoint without exposing its signed request", async () => {
+    const write = jest.spyOn(db, "batch");
+    const { registry, order } = await storePendingOrder();
+    expect(write).toHaveBeenCalledTimes(1);
+    write.mockRestore();
+
+    await db.close();
+    await db.open();
+    const read = jest.spyOn(db, "getMany");
+    const restored = await load();
+    expect(read).toHaveBeenCalledTimes(1);
+    const keys = [key, "LAST_PROCESSED_BLOCK_1", payloadKey];
+    expect(read).toHaveBeenCalledWith(expect.arrayContaining(keys));
+    read.mockRestore();
+    expect(restored.ownerOrders.get(owner)).toEqual(new Set([order]));
+    expect(restored.lastProcessedBlock).toEqual(registry.lastProcessedBlock);
+
+    const publicOrders = await dump();
+    expect(publicOrders).toContain(attempt.uid);
+    expect(publicOrders).not.toContain('"signature"');
+    expect(registry.stringifyOrders()).not.toContain(attempt.payload.signature);
+    const stored = await db.get(key);
+    expect(stored).not.toContain('"signature"');
+    expect(await db.get(payloadKey)).toContain(attempt.payload.signature);
+    expect(stored).toContain('"state":"pending"');
+  });
+
+  it.each([
+    [AttemptState.Accepted, "accepted"],
+    [AttemptState.LookupOnly, "lookup-only"],
+  ] as const)("restores %s without a retry payload", async (state, stored) => {
+    const { registry, order } = await storePendingOrder();
+    order.aave = { attempt: { ...attempt, state, payload: undefined } };
+    await registry.write();
+    expect(await db.getMany([payloadKey])).toEqual([undefined]);
+    expect(await db.get(key)).toContain(`"state":"${stored}"`);
+    const restored = await load();
+    expect(restored.ownerOrders.get(owner)).toEqual(new Set([order]));
+  });
+
+  it("discards saved fill totals and the old signature for an accepted partial order", async () => {
+    await storePendingOrder();
+    const record = JSON.parse(await db.get(key));
+    const saved = record.value[0][1].value[0].aave.attempt;
+    saved.state = AttemptState.Accepted;
+    saved.terms.partial = { filledBuyAmount: "5", filledSellAmount: "2" };
+    await db.put(key, JSON.stringify(record));
+    const restored = await Registry.load(storage, "1", 1);
+    const [rule] = [...(restored.ownerOrders.get(owner) ?? [])];
+    expect(rule.aave?.attempt).toMatchObject({
+      uid: attempt.uid,
+      state: AttemptState.Accepted,
+      terms: { partial: true },
+    });
+    expect(rule.aave?.attempt).not.toHaveProperty("payload");
+  });
+
+  it("rejects incomplete private retry data on startup", async () => {
+    const { registry } = await storePendingOrder();
+    const wrongExpiry = { ...attempt.payload, validTo: validTo + 1 };
+    const missing = "Invalid or missing signed payload";
+    await db.put(payloadKey, JSON.stringify({ [attempt.uid]: wrongExpiry }));
+    await expect(load()).rejects.toThrow(missing);
+    await db.del(payloadKey);
+    await expect(load()).rejects.toThrow(missing);
+
+    await db.put(payloadKey, "{");
+    expect(await dump()).toContain(attempt.uid);
+    await expect(load()).rejects.toThrow(SyntaxError);
+
+    registry.ownerOrders.clear();
+    await registry.write();
+    await db.put(
+      payloadKey,
+      JSON.stringify({ [attempt.uid]: attempt.payload })
+    );
+    await expect(load()).rejects.toThrow("without a pending order");
   });
 });

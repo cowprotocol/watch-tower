@@ -1,4 +1,13 @@
 import type { OrdersPerOwner } from "../types/model";
+import {
+  AAVE_ORDER_PAYLOADS,
+  encodeAaveState,
+  restoreAaveAttempts,
+} from "./aave/persistence";
+import type { AaveRuleState } from "./aave/types";
+
+export type { SavedPayloads } from "./aave/persistence";
+export type OrderState = { aave?: AaveRuleState };
 
 /** The database and public dumps share a JSON encoder. Only database writes collect private data. */
 export function defineOrderState<State, Payload>(codec: {
@@ -17,3 +26,11 @@ export function defineOrderState<State, Payload>(codec: {
     },
   };
 }
+
+// Restarts and public dumps must recognize saved state even when its handler is disabled.
+export const orderState = defineOrderState({
+  field: "aave",
+  privateKey: AAVE_ORDER_PAYLOADS,
+  encode: encodeAaveState,
+  restore: restoreAaveAttempts,
+});
