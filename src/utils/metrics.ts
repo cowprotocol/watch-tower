@@ -1,26 +1,36 @@
 import client from "prom-client";
 
+/** The operation to time, the metrics to update and an optional way to handle failures. */
 export interface MeasureTimeParams<T, U> {
-  action: () => T;
+  /** The work to run. The timer waits for any returned promise to settle. */
+  action: () => T | Promise<T>;
+  /** Labels shared by the duration and run count, in the order the metrics declare them. */
   labelValues: string[];
+  /** Records elapsed seconds, including time spent handling an error. */
   durationMetric: client.Histogram;
+  /** Counts every run, including failed ones. */
   totalRunsMetric: client.Counter;
-  errorHandler?: (err: any) => U;
-  errorMetric?: client.Counter;
+  /** Can return a fallback result or rethrow the error. Without a handler the caller gets the original error. */
+  errorHandler?: (err: unknown) => U | Promise<U>;
+  /** Counter with its labels already set. Required when an error handler is present. */
+  errorMetric?: {
+    /** Counts one failure before the error handler runs. */
+    inc(): void;
+  };
 }
 
-export function measureTime<T, U>({
+/** Returns the result of the action or its error handler. Records the duration and run count even if either throws. */
+export async function measureTime<T, U = never>({
   action,
   labelValues,
   durationMetric,
   totalRunsMetric,
   errorHandler,
   errorMetric,
-}: MeasureTimeParams<T, U>): T | U {
+}: MeasureTimeParams<T, U>): Promise<T | U> {
   const timer = durationMetric.labels(...labelValues).startTimer();
-  let result: T | U;
   try {
-    result = action();
+    return await action();
   } catch (err) {
     if (errorHandler === undefined) {
       throw err;
@@ -30,13 +40,12 @@ export function measureTime<T, U>({
       throw new Error("errorMetric must be defined if errorHandler is defined");
     }
 
-    errorMetric.labels(...labelValues).inc();
-    result = errorHandler(err);
+    errorMetric.inc();
+    return await errorHandler(err);
   } finally {
     timer();
+    totalRunsMetric.labels(...labelValues).inc();
   }
-  totalRunsMetric.labels(...labelValues).inc();
-  return result;
 }
 
 /** Seconds per HTTP attempt, measured separately for the first request and its retry. A batch counts as one request. */
