@@ -25,8 +25,8 @@ export function savedTermsFit(
     position.version !== inputs.limits?.version ||
     position.borrower !== inputs.limits?.borrower ||
     position.market !== inputs.config.market ||
-    sellToken.toLowerCase() !== inputs.config.collateralToken.toLowerCase() ||
-    buyToken.toLowerCase() !== inputs.config.debtToken.toLowerCase() ||
+    sellToken.toLowerCase() !== inputs.pair.collateralToken.toLowerCase() ||
+    buyToken.toLowerCase() !== inputs.pair.debtToken.toLowerCase() ||
     (inputs.config.expiry > 0 && attempt.validTo > inputs.config.expiry)
   )
     return false;
@@ -85,7 +85,7 @@ export function matchesSavedOrder(
     payload.sellToken === terms.sellToken &&
     payload.buyToken === terms.buyToken &&
     loan.amount === terms.principal &&
-    loan.token === inputs.config.debtToken &&
+    loan.token === inputs.pair.debtToken &&
     loan.receiver === owner &&
     loan.protocolAdapter === owner &&
     loan.liquidityProvider === inputs.flashLender
