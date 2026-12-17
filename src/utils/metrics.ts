@@ -39,6 +39,20 @@ export function measureTime<T, U>({
   return result;
 }
 
+/** Seconds per HTTP attempt, measured separately for the first request and its retry. A batch counts as one request. */
+export const rpcReadDuration = new client.Histogram({
+  name: "watch_tower_rpc_read_duration_seconds",
+  help: "Time spent on each HTTP read attempt, including batch requests",
+  labelNames: ["chain_id", "method", "attempt"],
+});
+
+/** Failed HTTP attempts by chain, RPC method and reason. A successful retry still leaves the first failure on record. */
+export const rpcReadFailures = new client.Counter({
+  name: "watch_tower_rpc_read_failures_total",
+  help: "Failed HTTP reads by method and error category",
+  labelNames: ["chain_id", "method", "reason"],
+});
+
 export const syncStatus = new client.Gauge({
   name: "watch_tower_sync_status",
   help: "Sync status. 1 if in sync, 0 otherwise",
