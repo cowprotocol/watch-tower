@@ -185,7 +185,7 @@ export class ChainContext {
   ): Promise<ChainContext> {
     const { rpc, deploymentBlock } = options;
 
-    const provider = getProvider(rpc.toLowerCase());
+    const provider = getProvider(rpc);
     const chainId = (await provider.getNetwork()).chainId;
 
     configureSdkAdapters(provider);
@@ -750,17 +750,16 @@ function _formatResult(result: boolean) {
 }
 
 function getProvider(rpcUrl: string): providers.Provider {
-  const log = getLogger({ name: "getProvider", args: [rpcUrl] });
+  const log = getLogger({ name: "getProvider" });
 
-  // if the rpcUrl is a websocket url, use the WebSocketProvider
-  if (rpcUrl.startsWith("ws")) {
+  // Check the scheme without changing the URL. The path can contain a case-sensitive API key.
+  if (/^wss?:\/\//i.test(rpcUrl)) {
     log.debug("Instantiating WS");
     return new providers.WebSocketProvider(rpcUrl);
   }
 
   log.debug("Instantiating HTTP");
 
-  // otherwise, use the JsonRpcProvider
   return new providers.JsonRpcProvider(rpcUrl);
 }
 
