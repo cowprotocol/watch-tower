@@ -50,7 +50,9 @@ export class AavePosition {
   /** Calculates the loan and sale limits from the borrower's balances, approval and available liquidity. */
   constructor(private readonly inputs: AaveQuoteInputs) {
     const { config, position, limits, portfolio } = inputs;
-    if (!limits || (limits.version === AaveVersion.V4 && !portfolio))
+    const totals =
+      limits?.version === AaveVersion.V4 ? portfolio : inputs.v3Totals;
+    if (!limits || !totals)
       throw new AaveInputError(AaveInputIssue.MissingLimits);
 
     this.collateral = {
@@ -71,8 +73,8 @@ export class AavePosition {
     this.target = config.targetHF.toBigInt();
     this.quoteTarget = this.target + QUOTE_TO_FILL_HF_MARGIN;
     this.collateralFactor = BigInt(position.collateralFactorBps);
-    this.otherDebt = portfolio?.otherDebt ?? 0n;
-    this.otherAdjustedCollateral = portfolio?.otherAdjustedCollateral ?? 0n;
+    this.otherDebt = totals.otherDebt;
+    this.otherAdjustedCollateral = totals.otherAdjustedCollateral;
     this.debtRoundingBuffer = limits.debtRoundingBuffer;
     this.collateralDebitBuffer = position.collateralDebitBuffer.toBigInt();
     this.flashLoanFeeBps = inputs.flashLoanFeeBps.toBigInt();
@@ -99,7 +101,7 @@ export class AavePosition {
     return this.otherAdjustedCollateral + (value * this.collateralFactor) / BPS;
   }
 
-  /** Returns the value of all debt left after the repayment, including debt in other V4 reserves. */
+  /** Returns the value of all debt left after the repayment, including debt in other reserves. */
   private remainingDebtValue(principal: bigint) {
     const { debt } = this;
     if (principal === debt.balance) return this.otherDebt;
