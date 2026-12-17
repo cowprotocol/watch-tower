@@ -19,6 +19,23 @@ export interface Config {
     processEveryNumBlocks?: number;
     orderBookApi?: string;
     pageSize?: number;
+    /**
+     * Maximum number of owners Watchtower can poll together. Defaults to one. Only owners whose orders all use the Aave handler can run together.
+     */
+    aavePollingConcurrency?: number;
+    /**
+     * Address of the contract that builds Aave repayment orders on this chain. Without it, Aave polling stays off.
+     */
+    aaveProtectionHandler?: string;
+    /**
+     * Each Protector address maps to its Aave version and the expected Keccak-256 hash of its runtime bytecode.
+     */
+    aaveDeployments?: {
+      [k: string]: {
+        version: 3 | 4;
+        codeHash: string;
+      };
+    };
     filterPolicy: {
       defaultAction: FilterAction;
       conditionalOrderIds?: {
