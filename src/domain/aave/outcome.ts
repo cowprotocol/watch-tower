@@ -1,3 +1,6 @@
+import { OrderBookApiError } from "@cowprotocol/sdk-order-book";
+import { TimeoutError } from "../../utils/timeout";
+
 /** Messages Watchtower can show when it cannot read an Aave position or prepare a repayment. */
 export enum AaveInputIssue {
   UnverifiedDeployment = "Missing verified Aave deployment",
@@ -13,6 +16,8 @@ export enum AaveInputIssue {
   TargetAlreadyMet = "The latest Aave collateral factor already meets the target. Refresh the position collateral configuration before selling.",
   InsufficientCollateral = "Aave collateral approval or supply cannot cover the target",
   UnreachableTarget = "Aave target health factor is unreachable even at the Aave oracle price",
+  QuoteTimeout = "Aave flash-loan quote budget elapsed",
+  InconsistentQuote = "CoW returned an inconsistent flash-loan quote",
 }
 
 /** An error with a public explanation of why Watchtower couldn't prepare the repayment. */
@@ -24,6 +29,15 @@ export class AaveInputError extends Error {
   }
 }
 
+/** Returns a public error message. For Orderbook errors it includes only the HTTP status because the response can contain a signed order. */
+export function aaveErrorReason(error: unknown) {
+  if (error instanceof AaveInputError || error instanceof TimeoutError)
+    return error.message;
+  if (error instanceof OrderBookApiError)
+    return `Orderbook HTTP ${error.response.status}`;
+  return "Aave request failed";
+}
+
 /** Codes for failed repayment checks, such as insufficient liquidity or a price outside the borrower's limits. */
 export enum QuoteError {
   LOAN_UNAVAILABLE = "LOAN_UNAVAILABLE",
@@ -31,6 +45,9 @@ export enum QuoteError {
   BELOW_ORACLE = "BELOW_ORACLE",
   COLLATERAL_BUDGET = "COLLATERAL_BUDGET",
   TARGET_MISSED = "TARGET_MISSED",
+  INSUFFICIENT_PROCEEDS = "INSUFFICIENT_PROCEEDS",
+  QUOTE_UNAVAILABLE = "QUOTE_UNAVAILABLE",
+  INVALID_PREVIEW = "INVALID_PREVIEW",
 }
 
 const reasons: Record<QuoteError, string> = {
@@ -40,6 +57,10 @@ const reasons: Record<QuoteError, string> = {
   BELOW_ORACLE: "quote is below the Aave oracle price after fees",
   COLLATERAL_BUDGET: "quote exceeds the Aave collateral budget after fees",
   TARGET_MISSED: "quote projects a health factor below the target",
+  INSUFFICIENT_PROCEEDS:
+    "SELL quote cannot cover the flash loan and premium within the collateral budget",
+  QUOTE_UNAVAILABLE: "No usable quote for the selected repayment",
+  INVALID_PREVIEW: "Aave signed order does not match the quote",
 };
 
 /** Returns a failed quote with an error code and the reason to show the operator. */

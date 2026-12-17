@@ -15,8 +15,22 @@ const QUOTE_TO_FILL_HF_MARGIN = 10n ** 15n;
 /** The balance in base units, the number of base units per whole token (`unit`) and the oracle price per whole token. */
 type Asset = { balance: bigint; unit: bigint; price: bigint };
 
+/** Returns the principal plus the flash loan fee rounded up to a whole base unit. */
+export function loanRepayment(principal: bigint, feeBps: bigint) {
+  // At 5 basis points the fee on 10,001 units rounds up to 6.
+  return principal + ceilDiv(principal * feeBps, BPS);
+}
+
 /** The debt to repay (`principal`), debt tokens to buy including the loan fee, and collateral to sell including the trading fee. */
 type BuyTerms = { principal: bigint; buyAmount: bigint; sellAmount: bigint };
+/** `bought` counts debt token base units. `sold` and `fee` count collateral token base units, and `sold` excludes the fee. */
+type QuotedSwap = { bought: bigint; sold: bigint; fee: bigint };
+
+/** Estimates the collateral needed for the requested BUY at the quoted rate, including the fixed trading fee. */
+function sellCostForBuy(buy: bigint, swap: QuotedSwap) {
+  return ceilDiv(buy * swap.sold, swap.bought) + swap.fee;
+}
+
 /** A borrower's balances, prices and limits at one block. Watchtower uses them to size and check repayments. */
 export class AavePosition {
   private readonly collateral: Asset;
@@ -151,6 +165,11 @@ export class AavePosition {
     );
   }
 
+  /** Returns the most collateral a SELL quote can spend, including fees, within the borrower's price and withdrawal limits. */
+  sellBudget(buy: bigint) {
+    return min(this.oracleSaleLimit(buy), this.saleLimit);
+  }
+
   /** Estimates the flash loan amount needed to reach the target health factor before we have an Orderbook quote. */
   planRepayment() {
     const { collateral, priceAfterDiscountBps, saleLimit } = this;
@@ -277,5 +296,60 @@ export class AavePosition {
       estimatedCollateralDebit,
       projectedHealthFactor,
     } as const;
+  }
+
+  /** Estimates and checks the BUY using the SELL price. Both prices must meet the borrower's oracle limits after fees. */
+  priceBuyFromSell(principal: bigint, buyAmount: bigint, swap: QuotedSwap) {
+    const price = this.validateQuotePrice(swap.bought, swap.sold + swap.fee);
+    if (!price.ok) return price;
+    if (swap.bought < buyAmount)
+      return quoteFailure(QuoteError.INSUFFICIENT_PROCEEDS);
+
+    // A SELL can buy more than the lender needs. The BUY covers only the principal and loan fee.
+    const sellAmount = sellCostForBuy(buyAmount, swap);
+    const checks = this.validateNewBuy({ principal, buyAmount, sellAmount });
+    return checks.ok ? { ...checks, sellAmount } : checks;
+  }
+
+  /** Calculates the largest loan the available collateral can cover at the quoted rate after both fees. */
+  private affordablePrincipal(swap: QuotedSwap, budget = this.saleLimit) {
+    const available = budget - swap.fee;
+    if (available <= 0n) return 0n;
+
+    const proceeds = (available * swap.bought) / swap.sold;
+    // Part of the debt tokens we buy goes to the flash lender as a fee.
+    const rate = BPS + this.flashLoanFeeBps;
+    return min(this.principalLimit, (proceeds * BPS) / rate);
+  }
+
+  /** Estimates a viable repayment and its collateral cost after fees. Rounding can leave gaps between valid amounts. */
+  findRepaymentForQuote(swap: QuotedSwap, validPrincipal?: bigint) {
+    const estimate = (principal: bigint) => {
+      const buyAmount = loanRepayment(principal, this.flashLoanFeeBps);
+      const sellAmount = sellCostForBuy(buyAmount, swap);
+      const check = this.validateNewBuy({ principal, buyAmount, sellAmount });
+      return check.ok ? { principal, sellAmount } : undefined;
+    };
+
+    // A valid first quote bounds the search even if a larger loan would fail.
+    const limit = validPrincipal ?? this.affordablePrincipal(swap);
+    let best = estimate(limit);
+    if (!best) {
+      // Rounding can put the largest loan just below the oracle price floor.
+      const budget = this.sellBudget(
+        loanRepayment(limit, this.flashLoanFeeBps)
+      );
+      if (budget >= this.saleLimit) return;
+      best = estimate(this.affordablePrincipal(swap, budget));
+      if (!best) return;
+    }
+    let low = 1n;
+    while (low < best.principal) {
+      const mid = (low + best.principal) / 2n;
+      const candidate = estimate(mid);
+      if (candidate) best = candidate;
+      else low = mid + 1n;
+    }
+    return best;
   }
 }
