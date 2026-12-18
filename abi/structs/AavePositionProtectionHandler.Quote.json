@@ -1,0 +1,37 @@
+{
+  "name": "quote",
+  "type": "tuple",
+  "internalType": "struct AavePositionProtectionHandler.Quote",
+  "components": [
+    {
+      "name": "sellToken",
+      "type": "address",
+      "internalType": "contract IERC20"
+    },
+    {
+      "name": "buyToken",
+      "type": "address",
+      "internalType": "contract IERC20"
+    },
+    {
+      "name": "sellAmount",
+      "type": "uint256",
+      "internalType": "uint256"
+    },
+    {
+      "name": "buyAmount",
+      "type": "uint256",
+      "internalType": "uint256"
+    },
+    {
+      "name": "appData",
+      "type": "bytes32",
+      "internalType": "bytes32"
+    },
+    {
+      "name": "validTo",
+      "type": "uint32",
+      "internalType": "uint32"
+    }
+  ]
+}
