@@ -42,7 +42,7 @@ export class AaveRegistration {
     );
   }
 
-  /** Stores the new registration transaction hash and clears the saved poll result. */
+  /** Stores the new registration transaction hash and clears the saved poll result. Keeps the previous repayment because it can still trade. */
   static refresh(stored: ConditionalOrder, tx: string) {
     stored.tx = tx;
     // The repayment threshold can change even when the conditional order ID stays the same.

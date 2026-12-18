@@ -1,5 +1,7 @@
 import { initLogging } from "../utils";
-import { WarmUpChain, warmUpChains } from "./run";
+import { ApiService, ChainContext, DBService } from "../services";
+import type { RunOptions } from "../types";
+import { run, WarmUpChain, warmUpChains } from "./run";
 
 // These tests deliberately drive the failure path, which logs errors by design
 initLogging({ logLevel: "SILENT" });
@@ -134,4 +136,42 @@ describe("warmUpChains", () => {
     await expect(warmUpChains(chains, { backoff })).resolves.toBe(1);
     expect(chains[1].warmUp).toHaveBeenCalledTimes(1);
   });
+});
+
+describe("run", () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  it.each([true, false])(
+    "keeps watching healthy networks when a registry fails (oneShot=%s)",
+    async (oneShot) => {
+      const api = {
+        start: jest.fn(),
+        stop: jest.fn(),
+        setChainContexts: jest.fn(),
+      };
+      jest
+        .spyOn(ApiService, "getInstance")
+        .mockReturnValue(api as unknown as ApiService);
+      jest
+        .spyOn(DBService, "getInstance")
+        .mockReturnValue({ close: jest.fn() } as unknown as DBService);
+      jest.spyOn(process, "on").mockReturnThis();
+      jest.spyOn(process, "exit").mockImplementation((code) => {
+        throw Error(`exit ${code}`);
+      });
+
+      const ready = healthy(100);
+      jest
+        .spyOn(ChainContext, "init")
+        .mockRejectedValueOnce(Error("Missing order registry for network 1"))
+        .mockResolvedValueOnce(ready as unknown as ChainContext);
+      const options = {
+        oneShot,
+        networks: [{ name: "mainnet" }, { name: "gnosis" }],
+      } as RunOptions;
+      await expect(run(options)).rejects.toThrow("exit 1");
+      expect(api.setChainContexts).toHaveBeenCalledWith([ready], ["mainnet"]);
+      expect(ready.warmUp).toHaveBeenCalledWith(oneShot);
+    }
+  );
 });

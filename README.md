@@ -98,6 +98,15 @@ The following keys are used:
 - `CONDITIONAL_ORDER_REGISTRY` - the registry of conditional orders by safe.
 - `CONDITIONAL_ORDER_REGISTRY_VERSION` - the version of the registry. This is used to migrate the registry when the schema changes.
 - `LAST_NOTIFIED_ERROR` - the last time an error was notified via Slack. This is used to prevent spamming the slack channel.
+- `AAVE_ORDER_PAYLOADS` holds the signed requests for pending Aave orders, keyed by order ID. Anyone with a valid request can submit it. Keep database copies private.
+
+##### Rolling back a Watchtower upgrade
+
+An older binary can remove a registration and leave its signed request behind, even if both versions use registry version 2. The next startup will refuse to load that chain.
+
+1. Before upgrading, stop Watchtower and back up the entire LevelDB directory. Keep the orders, signed requests and block checkpoint together. Public dumps omit signed requests and cannot restore the database.
+2. Before rolling back, stop the new version and preserve its database separately. Check outstanding order IDs against the Orderbook and settlement events. Wait for live orders to settle or expire and reconcile fills before resuming submissions.
+3. Run the older version on a separate copy of its pre-upgrade backup. Let it replay from that checkpoint. Never point it at the upgraded database. If you lack a consistent backup or cannot confirm an order's status, keep that chain stopped until you can recover it with a compatible version.
 
 ### Logging
 
@@ -150,6 +159,8 @@ Combine all of the above to control the log level of any modules:
 ### API Server
 
 Commands that run the watch-tower in a watching mode, will also start an API server. By default the API server will start on port `8080`. You can change the port using the `--api-port <apiPort>` CLI option.
+
+If one network fails to initialize, the other networks can still start. `/health` returns HTTP 503 and lists those failures in `failedNetworks`. A one-shot run exits with code 1 after processing the networks that started.
 
 The server exposes automatically:
 
