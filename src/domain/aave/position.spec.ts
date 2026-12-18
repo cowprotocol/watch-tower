@@ -132,6 +132,16 @@ it.each([AaveVersion.V3, AaveVersion.V4])(
   }
 );
 
+it("reports the same price error for a BUY and a SELL after fees", () => {
+  const position = sizing(AaveVersion.V4, { collateralDebitBuffer: 0 });
+  // At a 4% discount, 25 collateral tokens must buy at least 48 debt tokens.
+  const buy = { principal: 47n, buyAmount: 47n, sellAmount: 25n };
+  const swap = { bought: 47n, sold: 24n, fee: 1n };
+  const error = position.validateBuy(buy);
+  expect(error).toMatchObject({ ok: false, code: QuoteError.BELOW_ORACLE });
+  expect(position.priceBuyFromSell(50n, 50n, swap)).toEqual(error);
+});
+
 it("sizes a repayment only when the account needs protection", () => {
   expect(() => sizing(AaveVersion.V3).planRepayment()).toThrow(
     AaveInputIssue.TargetAlreadyMet
