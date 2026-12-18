@@ -17,6 +17,7 @@ export enum AaveInputIssue {
   InsufficientCollateral = "Aave collateral approval or supply cannot cover the target",
   UnreachableTarget = "Aave target health factor is unreachable even at the Aave oracle price",
   QuoteTimeout = "Aave flash-loan quote budget elapsed",
+  UnknownQuoteRejection = "Unrecognized Orderbook pricing rejection. Resume with the next pair.",
   InconsistentQuote = "CoW returned an inconsistent flash-loan quote",
 }
 

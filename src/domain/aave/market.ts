@@ -2,6 +2,8 @@ import { abi as erc20Abi } from "@cowprotocol/contracts/lib/contracts/IERC20.jso
 import { BigNumber, Contract, ethers } from "ethers";
 import {
   type AavePositionProtector,
+  AaveV3PositionProtector__factory,
+  AaveV4PositionProtector__factory,
   type AaveV3Pool,
   AaveV3Pool__factory,
 } from "../../types";
@@ -27,7 +29,7 @@ type ProtectorInputs = Awaited<
 >;
 
 /** Keep named fields from the decoded tuple, plus limits and balances for the selected pair. */
-export type AaveQuoteInputs = Omit<ProtectorInputs, keyof unknown[]> & {
+export type AaveQuoteInputs = Omit<ProtectorInputs[number], keyof unknown[]> & {
   v3Totals?: {
     otherAdjustedCollateral: bigint;
     otherDebt: bigint;
@@ -87,30 +89,31 @@ async function poolLiquidity(
 }
 
 /** Share the same promise for each reserve during this poll. */
-function cached<T>(read: (key: string) => Promise<T>) {
+function cached<T>(read: (key: string, deadline: number) => Promise<T>) {
   const cache = new Map<string, Promise<T>>();
-  return (key: string) => {
-    const result = cache.get(key) ?? read(key);
+  return (key: string, deadline: number) => {
+    const result = cache.get(key) ?? read(key, deadline);
     cache.set(key, result);
     return result;
   };
 }
 
 /** Reuse Pool reads even when the flash lender and the borrower's market are the same. */
-function poolReads(pool: AaveV3Pool, blockTag: number, deadline: number) {
+function poolReads(pool: AaveV3Pool, blockTag: number) {
   const flags = cached(async (asset) =>
     (await pool.getConfiguration(asset, { blockTag })).data.toBigInt()
   );
-  const liquidity = cached((asset) =>
+  const liquidity = cached((asset, deadline) =>
     poolLiquidity(pool, asset, blockTag, deadline)
   );
-  return { pool, flags, liquidity, blockTag, deadline };
+  return { pool, flags, liquidity, blockTag };
 }
 
 /** If any collateral has zero LTV, Aave only lets the borrower move that collateral while debt remains. */
 async function zeroLtvCollateral(
-  { pool, flags, blockTag, deadline }: ReturnType<typeof poolReads>,
-  borrower: string
+  { pool, flags, blockTag }: ReturnType<typeof poolReads>,
+  borrower: string,
+  deadline: number
 ) {
   const { data } = await pool.getUserConfiguration(borrower, { blockTag });
   // Each reserve uses two bits. The high bit marks collateral.
@@ -122,7 +125,7 @@ async function zeroLtvCollateral(
   await reserveBatches(ids, deadline, async (id) => {
     const token = await pool.getReserveAddressById(id, { blockTag });
     checkDeadline(deadline);
-    if (((await flags(token)) & 0xffffn) === 0n) zeroLtv.add(token);
+    if (((await flags(token, deadline)) & 0xffffn) === 0n) zeroLtv.add(token);
   });
   return zeroLtv;
 }
@@ -145,27 +148,50 @@ async function verifiedVersion(
   return deployment.version;
 }
 
-/** Reads the borrower's position. If a quote is needed, it reads the market limits at the same block. */
-export async function readAaveQuoteInputs(
+/** Read settings and native pairs once. Price each candidate at the same block. */
+export async function readAavePairs(
   protector: AavePositionProtector,
   blockTag: number,
   deployment?: AaveDeployment,
   deadline = Date.now() + AAVE_REQUEST_TIMEOUT_MS
-): Promise<AaveQuoteInputs> {
-  const inputs = await protector.quoteInputs({ blockTag });
-  if (!needsQuote(inputs)) return inputs;
-
-  // Verify the Protector before using the market addresses it returned.
+) {
   const version = await verifiedVersion(protector, blockTag, deployment);
-  const data = await readMarket(protector, inputs, blockTag, version, deadline);
-  if (version === AaveVersion.V3) return readLimits(inputs, data);
-
+  const adapter =
+    version === AaveVersion.V4
+      ? AaveV4PositionProtector__factory
+      : AaveV3PositionProtector__factory;
   checkDeadline(deadline);
-  const [collateralReserveId, debtReserveId] = await Promise.all([
-    protector.collateralReserveId({ blockTag }),
-    protector.debtReserveId({ blockTag }),
-  ]);
-  return readLimits(inputs, data, { collateralReserveId, debtReserveId });
+  const [settings, pairs] = await adapter
+    .connect(protector.address, protector.provider)
+    .getConfig({ blockTag });
+  let quotes: Promise<ProtectorInputs> | undefined;
+  let shared: ReturnType<typeof readMarket> | undefined;
+  async function read(
+    index: number,
+    until = deadline
+  ): Promise<AaveQuoteInputs> {
+    checkDeadline(until);
+    quotes ??= protector.quoteInputs({ blockTag });
+    const inputs = (await quotes)[index];
+    const pair = pairs[index];
+    if (!pair || !inputs)
+      throw new AaveInputError(AaveInputIssue.ReservePairChanged);
+    const { collateralToken, debtToken } = inputs.pair;
+    if (!needsQuote(inputs)) return inputs;
+    if (
+      "collateralToken" in pair &&
+      (collateralToken !== pair.collateralToken || debtToken !== pair.debtToken)
+    )
+      throw new AaveInputError(AaveInputIssue.ReservePairChanged);
+    shared ??= readMarket(protector, inputs, blockTag, version, until);
+    return readLimits(
+      inputs,
+      await shared,
+      until,
+      "collateralReserveId" in pair ? pair : undefined
+    );
+  }
+  return { market: settings.market, expiry: settings.expiry, pairs, read };
 }
 
 /** Load shared data only after the first eligible pair. Each poll owns its own block and caches. */
@@ -183,18 +209,17 @@ async function readMarket(
   const pool = (address: string) =>
     poolReads(
       AaveV3Pool__factory.connect(address, protector.provider),
-      blockTag,
-      deadline
+      blockTag
     );
   const lender = pool(first.flashLender);
   checkDeadline(deadline);
-  const shared = { borrower, lender, deadline };
+  const shared = { borrower, lender };
   // Start the first pair's cached lender check alongside the market reads.
-  const debtToken = first.config.debtToken;
+  const debtToken = first.pair.debtToken;
   if (version === AaveVersion.V4) {
     const [portfolio] = await Promise.all([
       readV4Portfolio(protector, market, borrower, blockTag, deadline),
-      lender.flags(debtToken),
+      lender.flags(debtToken, deadline),
     ]);
     return { ...shared, version, portfolio } as const;
   }
@@ -207,9 +232,9 @@ async function readMarket(
   );
   const [{ totalDebtBase, healthFactor }, zeroLtv] = await Promise.all([
     v3.getUserAccountData(borrower, { blockTag }),
-    zeroLtvCollateral(source, borrower),
-    lender.flags(debtToken),
-    index(debtToken),
+    zeroLtvCollateral(source, borrower, deadline),
+    lender.flags(debtToken, deadline),
+    index(debtToken, deadline),
   ]);
   const debt = totalDebtBase.toBigInt();
   // V3 rounds the WAD division half up, then floors the division by 10,000. Invert both for a lower bound.
@@ -223,18 +248,19 @@ async function readMarket(
 async function readLimits(
   inputs: AaveQuoteInputs,
   shared: Awaited<ReturnType<typeof readMarket>>,
+  deadline: number,
   pair?: { collateralReserveId: BigNumber; debtReserveId: BigNumber }
 ): Promise<AaveQuoteInputs> {
-  const { version, borrower, lender, deadline } = shared;
-  const { collateralToken, debtToken } = inputs.config;
+  const { version, borrower, lender } = shared;
+  const { collateralToken, debtToken } = inputs.pair;
   if (inputs.flashLender !== lender.pool.address)
     throw new AaveInputError(AaveInputIssue.ReservePairChanged);
   checkDeadline(deadline);
-  const flags = await lender.flags(debtToken);
+  const flags = await lender.flags(debtToken, deadline);
   checkDeadline(deadline);
   const enabled =
     flags & ACTIVE && !(flags & PAUSED) && flags & FLASH_LOANS_ENABLED;
-  const flash = () => (enabled ? lender.liquidity(debtToken) : 0n);
+  const flash = () => (enabled ? lender.liquidity(debtToken, deadline) : 0n);
 
   if (version === AaveVersion.V4) {
     if (!pair) throw new AaveInputError(AaveInputIssue.InvalidReserveIds);
@@ -265,8 +291,8 @@ async function readLimits(
   const canWithdraw = zeroLtv.size === 0 || zeroLtv.has(collateralToken);
   const [flashLiquidity, collateralLiquidity, index] = await Promise.all([
     flash(),
-    canWithdraw ? shared.liquidity(collateralToken) : 0n,
-    shared.index(debtToken),
+    canWithdraw ? shared.liquidity(collateralToken, deadline) : 0n,
+    shared.index(debtToken, deadline),
   ]);
   if (index.isZero()) throw new AaveInputError(AaveInputIssue.InvalidDebtIndex);
 
