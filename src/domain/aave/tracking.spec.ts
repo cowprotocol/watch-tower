@@ -39,11 +39,8 @@ function fixture(pageSize = 2) {
   const logs = jest.spyOn(provider, "getLogs").mockResolvedValue([]);
   const readInputs = jest.fn().mockResolvedValue({
     needsProtection: true,
-    config: {
-      market: position.market,
-      debtToken: buyToken,
-      collateralToken: sellToken,
-    },
+    config: { market: position.market },
+    pair: { collateralToken: sellToken, debtToken: buyToken },
   } as AaveQuoteInputs);
 
   const context: Pick<ChainContext, "chainId" | "provider" | "pageSize"> = {
@@ -83,13 +80,15 @@ it("keeps tracking a full-fill BUY when Settlement reports less than the signed 
   expect(f.readInputs).not.toHaveBeenCalled();
 });
 
-it("stops tracking a partially filled BUY at expiry without counting a miss", async () => {
+it("tracks a partial BUY through its last valid second without counting a miss", async () => {
   const f = fixture();
   f.attempt.terms.partial = true;
   f.call.mockResolvedValue(filled(10));
   await f.poll(100, validTo - 1);
   expect(f.rule.aave?.attempt?.uid).toBe(uid);
   await f.poll(101, validTo);
+  expect(f.rule.aave?.attempt?.uid).toBe(uid);
+  await f.poll(102, validTo + 1);
   expect(f.rule.aave?.attempt).toBeUndefined();
   expect(f.rule.aave?.previousMiss).toBeUndefined();
 });

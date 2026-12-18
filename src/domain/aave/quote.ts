@@ -3,6 +3,8 @@ import { AppDataSdk } from "@cowprotocol/cow-sdk";
 import {
   OrderBookApi,
   OrderBookApiError,
+  OrderPostError,
+  PriceEstimationError,
   OrderKind as QuoteKind,
   type OrderQuoteRequest,
   OrderQuoteSideKindBuy,
@@ -12,7 +14,7 @@ import {
 } from "@cowprotocol/sdk-order-book";
 import { ethers } from "ethers";
 
-import { withTimeout } from "../../utils/timeout";
+import { TimeoutError, withTimeout } from "../../utils/timeout";
 import { retryAfterEpoch } from "../orderbook/recovery";
 import { needsQuote, type AaveQuoteInputs } from "./market";
 import { BPS } from "./math";
@@ -20,7 +22,6 @@ import { AavePosition, loanRepayment } from "./position";
 import {
   AaveInputError,
   AaveInputIssue,
-  aaveErrorReason,
   QuoteError,
   quoteFailure,
 } from "./outcome";
@@ -32,6 +33,47 @@ const MIN_REQUOTE_SAVINGS_BPS = 500n;
 const AAVE_SIGNATURE_GAS = 150_000;
 
 const appDataSdk = new AppDataSdk();
+
+const pairErrors = new Set<string>([
+  ...Object.values(PriceEstimationError.errorType),
+  // The SDK doesn't include these pricing errors yet.
+  "InsufficientLiquidity",
+  "TokenTemporarilySuspended",
+  "TradingOutsideAllowedWindow",
+  "SellAmountDoesNotCoverFee",
+]);
+
+/** Only pair-specific pricing errors allow another quote. Service failures and invalid replies stop the poll. */
+function unavailablePair(error: unknown) {
+  if (error instanceof TimeoutError)
+    return quoteFailure(QuoteError.QUOTE_UNAVAILABLE, error.message);
+  if (
+    error instanceof OrderBookApiError &&
+    [400, 404].includes(error.response.status)
+  ) {
+    const type = (error.body as { errorType?: unknown } | undefined)?.errorType;
+    if (typeof type !== "string" || !type.trim()) throw error;
+    if (pairErrors.has(type))
+      return quoteFailure(QuoteError.QUOTE_UNAVAILABLE, type);
+
+    // Each pair uses the same expiry and order settings.
+    const validation = OrderPostError.errorType;
+    switch (type) {
+      case validation.INSUFFICIENT_VALID_TO:
+      case validation.EXCESSIVE_VALID_TO:
+      case validation.INVALID_APP_DATA:
+      case validation.APP_DATA_HASH_MISMATCH:
+      case validation.UNSUPPORTED_BUY_TOKEN_DESTINATION:
+      case validation.UNSUPPORTED_SELL_TOKEN_SOURCE:
+      case validation.INVALID_NATIVE_SELL_TOKEN:
+      case validation.SAME_BUY_AND_SELL_TOKEN:
+        throw error;
+      default:
+        throw new AaveInputError(AaveInputIssue.UnknownQuoteRejection);
+    }
+  }
+  throw error;
+}
 
 /** Returns a quote for buying enough debt tokens to repay the flash loan and fee, or a reason the quote failed. */
 export async function quoteAaveProtection(
@@ -47,7 +89,7 @@ export async function quoteAaveProtection(
     return quoteFailure(QuoteError.LOAN_UNAVAILABLE);
 
   const sizing = new AavePosition(inputs);
-  if (inputs.portfolio && sizing.pairCannotReachTarget)
+  if (sizing.pairCannotReachTarget)
     return quoteFailure(QuoteError.PAIR_UNREACHABLE);
 
   // The first estimate uses the oracle price and the borrower's discount limit. The Orderbook price may change how much we repay.
@@ -68,28 +110,13 @@ export async function quoteAaveProtection(
     ? deadline - Math.floor(budgetMs / SELL_FALLBACK_BUDGET_DIVISOR)
     : deadline;
 
-  const buyQuote = priceBuyWithOneResize(
+  const buyResult = await priceBuyWithOneResize(
     request,
     sizing,
     principal,
     buyDeadline
-  );
-  if (!inputs.portfolio) return buyQuote;
-
-  const buyResult = await buyQuote.catch((error) => {
-    if (
-      error instanceof OrderBookApiError &&
-      (error.response.status === 429 || error.response.status >= 500)
-    )
-      throw error;
-    if (
-      error instanceof AaveInputError &&
-      error.issue === AaveInputIssue.InconsistentQuote
-    )
-      throw error;
-    return quoteFailure(QuoteError.QUOTE_UNAVAILABLE, aaveErrorReason(error));
-  });
-  if (buyResult.ok) return buyResult;
+  ).catch(unavailablePair);
+  if (buyResult.ok || !inputs.portfolio) return buyResult;
 
   // The SELL quote tells us how many debt tokens the available collateral would buy. We use that rate for the original loan amount.
   const buy = loanRepayment(principal, inputs.flashLoanFeeBps.toBigInt());
@@ -118,7 +145,7 @@ export async function quoteAaveProtection(
       ...checks,
     };
   } catch (error) {
-    const sellFailure = aaveErrorReason(error);
+    const sellFailure = unavailablePair(error).reason;
     return quoteFailure(
       QuoteError.QUOTE_UNAVAILABLE,
       `BUY quote failed (${buyResult.reason}). SELL fallback failed (${sellFailure}).`
@@ -207,7 +234,7 @@ async function fetchProtectionQuote(
   deadline: number,
   sellBudget?: bigint
 ) {
-  const { config, flashLender } = inputs;
+  const { pair, flashLender } = inputs;
   const isBuy = sellBudget === undefined;
   const buyAmount = loanRepayment(principal, inputs.flashLoanFeeBps.toBigInt());
 
@@ -221,7 +248,7 @@ async function fetchProtectionQuote(
         liquidityProvider: flashLender,
         protocolAdapter: protector,
         receiver: protector,
-        token: config.debtToken,
+        token: pair.debtToken,
         amount: principal.toString(),
       },
     },
@@ -230,8 +257,8 @@ async function fetchProtectionQuote(
   const appDataHash = ethers.utils.id(appData);
 
   const terms = {
-    sellToken: config.collateralToken,
-    buyToken: config.debtToken,
+    sellToken: pair.collateralToken,
+    buyToken: pair.debtToken,
     receiver: protector,
     validTo,
   };
