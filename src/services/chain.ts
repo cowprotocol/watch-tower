@@ -13,7 +13,6 @@ import { checkForAndPlaceOrder } from "../domain/polling";
 import { policy } from "../domain/polling/filtering";
 import {
   ComposableCoW,
-  ConditionalOrderCreatedEvent,
   ContextOptions,
   Multicall3,
   Multicall3__factory,
@@ -103,10 +102,7 @@ export interface FilterPolicyConfig {
   // authToken: string; // TODO: Implement authToken
 }
 
-/**
- * The chain context handles watching a single chain for new conditional orders
- * and executing them.
- */
+/** The provider, contracts and order registry that Watchtower uses to monitor one chain. */
 export class ChainContext {
   readonly deploymentBlock: number;
   readonly pageSize: number;
@@ -205,12 +201,7 @@ export class ChainContext {
     return context;
   }
 
-  /**
-   * Warm up the chain watcher by fetching the latest block number and
-   * checking if the chain is in sync.
-   * @param oneShot if true, only warm up the chain watcher and return
-   * @returns the run promises for what needs to be watched
-   */
+  /** Scans for registrations since the last saved block. In one-shot mode, it returns without subscribing to new blocks. */
   public async warmUp(oneShot?: boolean) {
     const { provider, chainId, processEveryNumBlocks } = this;
     const log = getLogger({ name: "warmUp", chainId });
@@ -314,19 +305,20 @@ export class ChainContext {
           log.debug(`Found ${events.length} events`);
         }
 
-        // Get relevant block numbers to process (the ones with relevant events)
-        const eventsByBlock = events.reduce<
-          Record<number, ConditionalOrderCreatedEvent[]>
-        >((acc, event) => {
-          const events = acc[event.blockNumber];
-          if (events) {
-            events.push(event);
-          } else {
-            acc[event.blockNumber] = [event];
-          }
+        // Apply all registrations in a block before polling its orders.
+        const eventsByBlock = events.reduce<Record<number, providers.Log[]>>(
+          (acc, event) => {
+            const events = acc[event.blockNumber];
+            if (events) {
+              events.push(event);
+            } else {
+              acc[event.blockNumber] = [event];
+            }
 
-          return acc;
-        }, {});
+            return acc;
+          },
+          {}
+        );
 
         // The keys are strings. Sorting them as numbers puts block 99 before block 100.
         const blockNumbers = Object.keys(eventsByBlock).map(Number);
@@ -341,7 +333,7 @@ export class ChainContext {
           });
         }
 
-        // Persist "toBlock" as the last block (even if there's no events, we are caught up until this block)
+        // Save the last block we scanned, even if the page contained no registrations.
         lastProcessedBlock = await persistLastProcessedBlock({
           context: this,
           block: await rpc(
@@ -569,18 +561,11 @@ export class ChainContext {
   }
 }
 
-/**
- * Process events in a block.
- * @param context of the chain who's block is being processed
- * @param block from which the events were emitted
- * @param events an array of conditional order created events
- * @param blockNumberOverride to override the block number when polling the SDK
- * @param blockTimestampOverride  to override the block timestamp when polling the SDK
- */
+/** Processes the block's registrations and polls orders if the block falls on the configured polling interval. */
 async function processBlockEvent(
   context: ChainContext,
   block: providers.Block,
-  events: ConditionalOrderCreatedEvent[],
+  events: providers.Log[],
   blockNumberOverride?: number,
   blockTimestampOverride?: number
 ) {
@@ -595,13 +580,11 @@ async function processBlockEvent(
     blockNumber: block.number,
   });
 
-  // Transaction watcher for adding new contracts
   let hasErrors = false;
   for (const event of events) {
     const receipt = await provider.getTransactionReceipt(event.transactionHash);
 
     if (receipt) {
-      // run action
       log.debug(`Process new order event of TX ${event.transactionHash}`);
       const result = await processNewOrderEvent(context, event)
         .then(() => true)
@@ -622,10 +605,8 @@ async function processBlockEvent(
     }
   }
 
-  // Decide if we should process this block
   const shouldProcessBlock = block.number % processEveryNumBlocks === 0;
 
-  // Check programmatic  orders and place orders if necessary
   if (shouldProcessBlock) {
     const result = await checkForAndPlaceOrder(
       context,
@@ -653,6 +634,7 @@ async function processBlockEvent(
   }
 }
 
+/** Saves the last processed block so a restart begins at the following block. */
 async function persistLastProcessedBlock(params: {
   context: ChainContext;
   block: ethers.providers.Block;
@@ -660,14 +642,11 @@ async function persistLastProcessedBlock(params: {
 }) {
   const { context, block, log } = params;
 
-  // Set the last processed block to the current block number
   context.registry.lastProcessedBlock = blockToRegistryBlock(block);
 
-  // Save the registry
   await context.registry.write();
   log.debug(`Block has been processed`);
 
-  // Set the block metrics
   const chain = context.chainId.toString();
   metrics.blockTimestamp.labels(chain).set(block.timestamp);
   metrics.blockHeight.labels(chain).set(block.number);
@@ -675,11 +654,12 @@ async function persistLastProcessedBlock(params: {
   return context.registry.lastProcessedBlock;
 }
 
+/** Processes the block and saves it as the last processed block even if registration or polling fails. */
 async function processBlockAndPersist(params: {
   context: ChainContext;
   block?: providers.Block;
   blockNumber: number;
-  events: ConditionalOrderCreatedEvent[];
+  events: providers.Log[];
   currentBlock?: providers.Block;
   log: LoggerWithMethods;
   provider: ethers.providers.Provider;
@@ -687,7 +667,6 @@ async function processBlockAndPersist(params: {
   const { context, block, blockNumber, events, currentBlock, log, provider } =
     params;
 
-  // Accept optional block object, in case it was already fetched
   const _block = block || (await provider.getBlock(blockNumber));
 
   try {
@@ -705,12 +684,13 @@ async function processBlockAndPersist(params: {
   }
 }
 
-async function pollContractForEvents(
+/** Returns the selected owners' `ConditionalOrderCreated` logs with the emitting address and transaction hash intact. */
+export async function pollContractForEvents(
   fromBlock: number,
   toBlock: number | "latest",
-  context: ChainContext,
-  log: LoggerWithMethods
-): Promise<ConditionalOrderCreatedEvent[]> {
+  context: Pick<ChainContext, "provider" | "chainId" | "addresses">,
+  log: Pick<LoggerWithMethods, "error">
+): Promise<providers.Log[]> {
   const { provider, chainId, addresses } = context;
   const composableCow = composableCowContract(provider, chainId);
   const eventName = "ConditionalOrderCreated(address,(address,bytes32,bytes))";
@@ -722,29 +702,25 @@ async function pollContractForEvents(
     topics: [topic],
   });
 
-  return logs.reduce<ConditionalOrderCreatedEvent[]>((acc, event) => {
+  const isSelected = policy.selectedOwners(addresses);
+  return logs.filter((event) => {
     try {
-      const decoded = composableCow.interface.decodeEventLog(
+      // The owner's address is in the log topics. Decode it before applying `--only-owner`.
+      const { owner } = composableCow.interface.decodeEventLog(
         topic,
         event.data,
         event.topics
-      ) as unknown as ConditionalOrderCreatedEvent;
-
-      if (!addresses || addresses.includes(decoded.args.owner)) {
-        acc.push({
-          ...decoded,
-          ...event,
-        });
-      }
+      );
+      return isSelected(owner);
     } catch (error) {
       log.error(
         "Failed to decode ConditionalOrderCreated RPC log",
         { fromBlock, toBlock, rpcLog: event },
         error
       );
+      return false;
     }
-    return acc;
-  }, []);
+  });
 }
 
 function _formatResult(result: boolean) {

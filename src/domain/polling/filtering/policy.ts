@@ -27,25 +27,29 @@ export interface FilterParams {
   conditionalOrderParams: ConditionalOrderParams;
 }
 
+/** Returns a function that matches owner addresses regardless of case. Without `--only-owner`, all addresses match. */
+export function selectedOwners(addresses?: string[]) {
+  const owners =
+    addresses && new Set(addresses.map((address) => address.toLowerCase()));
+  return (owner: string) => owners?.has(owner.toLowerCase()) ?? true;
+}
+
+/** The operator's policy for accepting, skipping or dropping conditional orders on one chain. */
 export class FilterPolicy {
   protected config: PolicyConfig | undefined;
 
+  /** Builds the policy from the chain configuration and stores owner addresses in lowercase. */
   constructor(config: Config["networks"][number]["filterPolicy"]) {
     this.config = {
       defaultAction: FilterAction[config.defaultAction],
-      owners: this.convertToMap(config.owners),
+      owners: this.convertToMap(config.owners, true),
       handlers: this.convertToMap(config.handlers),
       transactions: this.convertToMap(config.transactions),
       conditionalOrderIds: this.convertToMap(config.conditionalOrderIds),
     };
   }
 
-  /**
-   * Decide if a conditional order should be processed, ignored, or dropped base in some filtering rules
-   *
-   * @param filterParams params required for the pre-filtering, including the conditional order params, chainId and the owner contract
-   * @returns The action that should be performed with the conditional order
-   */
+  /** Returns the first matching action for the order ID, transaction, owner or handler, in that order. Otherwise returns the default action. */
   preFilter({
     conditionalOrderId: programmaticOrderId,
     transaction,
@@ -63,11 +67,10 @@ export class FilterPolicy {
       transactions,
     } = this.config;
 
-    // Find the first matching rule
     const action =
       programmaticOrderIds.get(programmaticOrderId) ||
       transactions.get(transaction) ||
-      owners.get(owner) ||
+      owners.get(owner.toLowerCase()) ||
       handlers.get(conditionalOrderParams.handler);
 
     if (action) {
@@ -77,13 +80,20 @@ export class FilterPolicy {
     return this.config.defaultAction;
   }
 
-  private convertToMap(object?: {
-    [k: string]: FilterActionSchema;
-  }): Map<string, FilterAction> {
+  /** Returns true only for an ACCEPT entry under this owner's address. The default action doesn't count. */
+  explicitlyAcceptsOwner(owner: string): boolean {
+    return this.config?.owners.get(owner.toLowerCase()) === FilterAction.ACCEPT;
+  }
+
+  /** Maps each configured key to its FilterAction. Lowercases the keys when `normalizeAddress` is set. */
+  private convertToMap(
+    object?: { [k: string]: FilterActionSchema },
+    normalizeAddress = false
+  ): Map<string, FilterAction> {
     return object
       ? new Map(
           Object.entries(object).map(([key, value]) => [
-            key,
+            normalizeAddress ? key.toLowerCase() : key,
             FilterAction[value],
           ])
         )

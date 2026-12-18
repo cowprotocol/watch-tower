@@ -33,13 +33,14 @@ enum RegistrationResult {
   Refreshed,
 }
 
-/** Saves conditional orders added or updated by this event. */
+/** Applies a registration or Merkle root update and saves any changes to the registry. */
 export async function processNewOrderEvent(
   context: ChainContext,
   event: providers.Log
 ) {
   const { chainId, registry } = context;
 
+  /** Counts new orders and waits for the registry write before the event timer stops. */
   const action = async () => {
     const { transactionHash: tx, blockNumber } = event;
 
@@ -74,7 +75,11 @@ export async function processNewOrderEvent(
     durationMetric: metrics.addContractsRunDurationSeconds,
     totalRunsMetric: metrics.addContractRunsTotal,
     errorHandler: handleExecutionError,
-    errorMetric: metrics.addContractsErrorsTotal,
+    // Only the error counter needs the function name as well as the chain ID.
+    errorMetric: metrics.addContractsErrorsTotal.labels(
+      String(chainId),
+      "processNewOrderEvent"
+    ),
   });
 }
 
