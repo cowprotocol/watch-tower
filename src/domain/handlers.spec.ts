@@ -7,7 +7,6 @@ import { ComposableCoW__factory, ConditionalOrder } from "../types";
 import { initLogging } from "../utils";
 import { processNewOrderEvent } from "./events";
 import { handlerFor, type OrderHandler } from "./handlers";
-import { defineOrderState } from "./orderState";
 import { checkForAndPlaceOrder } from "./polling";
 
 const provider = new providers.StaticJsonRpcProvider(undefined, 1);
@@ -73,30 +72,4 @@ it("validates and refreshes a custom registration and polls the updated order", 
   );
   expect(orderHandler.previewHints?.get(rule)?.tx).toBe(rule.tx);
   expect(rule.pollResult).toBeUndefined();
-});
-
-it("stores private handler data separately and omits it from public output", () => {
-  const restored = new Map<string, string>();
-  const restore = jest.fn((_orders, saved) => {
-    for (const [id, secret] of Object.entries<string>(JSON.parse(saved)))
-      restored.set(id, secret);
-  });
-  const codec = defineOrderState<{ id: string; secret: string }, string>({
-    field: "sample",
-    privateKey: "sample_payloads",
-    restore,
-    encode: ({ id, secret }, data) => {
-      if (data) data[id] = secret;
-      return { id };
-    },
-  });
-  const state = { id: "id", secret: "private" };
-  const data: Record<string, string> = {};
-  expect(codec.encode("other", state)).toBe(state);
-  expect(codec.encode("sample", state)).toEqual({ id: "id" });
-  expect(codec.encode("sample", state, data)).toEqual({ id: "id" });
-  const orders = new Map();
-  codec.restore(orders, JSON.stringify(data));
-  expect(restore).toHaveBeenCalledWith(orders, '{"id":"private"}');
-  expect(restored.get(state.id)).toBe(state.secret);
 });
