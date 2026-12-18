@@ -62,6 +62,40 @@ export const rpcReadFailures = new client.Counter({
   labelNames: ["chain_id", "method", "reason"],
 });
 
+/** Seconds spent on each step from reading the position to submitting the order, including steps that fail. */
+export const orderStageDuration = new client.Histogram({
+  name: "watch_tower_order_stage_duration_seconds",
+  help: "Time spent in each stage of order polling",
+  labelNames: ["chain_id", "stage"],
+  buckets: [0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30],
+});
+
+/** Order steps that get separate timings. Preview checks the order from ComposableCoW. The signature check asks the Protector to verify it. */
+type OrderStage =
+  | "position"
+  | "quote"
+  | "preview"
+  | "signature"
+  | "save"
+  | "submit";
+
+/** Returns a timer that records each order step under the given chain ID. */
+export function orderTimer(chainId: number) {
+  /** Runs one step with the supplied arguments and records how long it took, whether it succeeded or failed. */
+  return async function time<Args extends unknown[], T>(
+    stage: OrderStage,
+    action: (...args: Args) => Promise<T>,
+    ...args: Args
+  ) {
+    const stop = orderStageDuration.labels(String(chainId), stage).startTimer();
+    try {
+      return await action(...args);
+    } finally {
+      stop();
+    }
+  };
+}
+
 export const syncStatus = new client.Gauge({
   name: "watch_tower_sync_status",
   help: "Sync status. 1 if in sync, 0 otherwise",
