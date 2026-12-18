@@ -49,6 +49,7 @@ const address = (value: number) =>
   ethers.utils.hexZeroPad(ethers.utils.hexlify(value), 20);
 const signedCode = "0x6000";
 const BLOCK = 123;
+const { parseEther } = ethers.utils;
 
 /** Creates a test reader for V3 or V4 with a mock provider that checks the block on every contract call. */
 function marketReader(
@@ -131,6 +132,8 @@ function marketReader(
     const collateralAToken = address(11);
     serve(collateralAToken, token, { totalSupply: () => [collateralSupply] });
     serve(market, pool, {
+      getUserAccountData: () => [0, 12_000_000_000, 0, 0, 0, parseEther("1")],
+      getUserConfiguration: () => [{ data: 2 }],
       getReserveAToken: () => [collateralAToken],
       getVirtualUnderlyingBalance: () => [51],
       getReserveNormalizedVariableDebt: () => [12n * 10n ** 26n],
@@ -210,13 +213,18 @@ function marketReader(
 
 it("reads the loan limit from the lender and the withdrawal limit and debt index from the borrower's V3 Pool", async () => {
   const reader = marketReader(AaveVersion.V3);
-  expect((await reader.load()).limits).toMatchObject({
+  const inputs = await reader.load();
+  expect(inputs.v3Totals).toEqual({
+    otherAdjustedCollateral: 1_920_000_000n,
+    otherDebt: 2_800_000_000n,
+  });
+  expect(inputs.limits).toMatchObject({
     flashLiquidity: 63n,
     collateralLiquidity: 51n,
     debtRoundingBuffer: 2n,
   });
-  expect(reader.code).toHaveBeenCalledWith(address(4), BLOCK);
   expect(reader.checksBeforeFirstReply.size).toBe(2);
+  expect(reader.code).toHaveBeenCalledWith(address(4), BLOCK);
 });
 
 it("keeps V3 withdrawals available when the lender disables flash loans", async () => {
@@ -238,8 +246,8 @@ it("caps each V3 withdrawal and flash loan at its own aToken supply", async () =
 it("values all V4 positions with refreshed collateral factors and reads each selected asset's Hub", async () => {
   const reader = marketReader(AaveVersion.V4);
   const inputs = await reader.load();
-  expect(reader.checksBeforeFirstReply.size).toBe(2);
   // Each base unit is worth 300 / 100 = 3. Collateral rounds down from 101 × 3 × 75% to 227. Debt is 29 × 3 = 87.
+  expect(reader.checksBeforeFirstReply.size).toBe(2);
   expect(inputs.portfolio).toEqual({
     collateralReserveId: "0",
     debtReserveId: "1",

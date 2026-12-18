@@ -5,10 +5,10 @@ import {
   type AaveV3Pool,
   AaveV3Pool__factory,
 } from "../../types";
-import { ceilDiv, min } from "./math";
+import { BPS, ceilDiv, min } from "./math";
 import { AaveInputError, AaveInputIssue } from "./outcome";
 import { AAVE_REQUEST_TIMEOUT_MS } from "./request";
-import { portfolioLimits } from "./portfolio";
+import { checkDeadline, readV4Portfolio, reserveBatches } from "./portfolio";
 import { AaveVersion } from "./types";
 
 // V3 packs the reserve's status and permissions into one integer.
@@ -26,8 +26,12 @@ type ProtectorInputs = Awaited<
   ReturnType<AavePositionProtector["quoteInputs"]>
 >;
 
-/** The Protector's reply with optional market limits and V4 balances for pricing a repayment. */
-export type AaveQuoteInputs = ProtectorInputs & {
+/** Keep named fields from the decoded tuple, plus limits and balances for the selected pair. */
+export type AaveQuoteInputs = Omit<ProtectorInputs, keyof unknown[]> & {
+  v3Totals?: {
+    otherAdjustedCollateral: bigint;
+    otherDebt: bigint;
+  };
   limits?: {
     version: AaveVersion;
     borrower: string;
@@ -64,13 +68,15 @@ export function needsQuote({
 async function poolLiquidity(
   pool: AaveV3Pool,
   asset: string,
-  blockTag: number
+  blockTag: number,
+  deadline: number
 ) {
   const at = { blockTag };
   const aTokenAddress = await pool.getReserveAToken(asset, at);
   const aToken = new Contract(aTokenAddress, erc20Abi, pool.provider);
   const underlying = new Contract(asset, erc20Abi, pool.provider);
 
+  checkDeadline(deadline);
   const [cash, virtualBalance, supply]: BigNumber[] = await Promise.all([
     underlying.balanceOf(aTokenAddress, at),
     pool.getVirtualUnderlyingBalance(asset, at),
@@ -80,17 +86,45 @@ async function poolLiquidity(
   return min(available, supply.toBigInt());
 }
 
-/** Returns the available flash loan amount, or zero if the reserve is inactive, paused or blocks flash loans. */
-async function flashLoanLiquidity(
-  pool: AaveV3Pool,
-  debtToken: string,
-  blockTag: number
+/** Share the same promise for each reserve during this poll. */
+function cached<T>(read: (key: string) => Promise<T>) {
+  const cache = new Map<string, Promise<T>>();
+  return (key: string) => {
+    const result = cache.get(key) ?? read(key);
+    cache.set(key, result);
+    return result;
+  };
+}
+
+/** Reuse Pool reads even when the flash lender and the borrower's market are the same. */
+function poolReads(pool: AaveV3Pool, blockTag: number, deadline: number) {
+  const flags = cached(async (asset) =>
+    (await pool.getConfiguration(asset, { blockTag })).data.toBigInt()
+  );
+  const liquidity = cached((asset) =>
+    poolLiquidity(pool, asset, blockTag, deadline)
+  );
+  return { pool, flags, liquidity, blockTag, deadline };
+}
+
+/** If any collateral has zero LTV, Aave only lets the borrower move that collateral while debt remains. */
+async function zeroLtvCollateral(
+  { pool, flags, blockTag, deadline }: ReturnType<typeof poolReads>,
+  borrower: string
 ) {
-  const { data } = await pool.getConfiguration(debtToken, { blockTag });
-  const flags = data.toBigInt();
-  if (!(flags & ACTIVE) || flags & PAUSED || !(flags & FLASH_LOANS_ENABLED))
-    return 0n;
-  return poolLiquidity(pool, debtToken, blockTag);
+  const { data } = await pool.getUserConfiguration(borrower, { blockTag });
+  // Each reserve uses two bits. The high bit marks collateral.
+  const ids: number[] = [];
+  const zeroLtv = new Set<string>();
+  for (let bits = data.toBigInt(), id = 0; bits; bits >>= 2n, id++)
+    if (bits & 2n) ids.push(id);
+  if (ids.length < 2) return zeroLtv;
+  await reserveBatches(ids, deadline, async (id) => {
+    const token = await pool.getReserveAddressById(id, { blockTag });
+    checkDeadline(deadline);
+    if (((await flags(token)) & 0xffffn) === 0n) zeroLtv.add(token);
+  });
+  return zeroLtv;
 }
 
 /** Returns the configured Aave version (3 or 4) after checking the Protector's deployed code against the expected hash. */
@@ -111,7 +145,7 @@ async function verifiedVersion(
   return deployment.version;
 }
 
-/** Reads the position at one block. If it needs a quote, checks flash loan and market limits in parallel at that block. */
+/** Reads the borrower's position. If a quote is needed, it reads the market limits at the same block. */
 export async function readAaveQuoteInputs(
   protector: AavePositionProtector,
   blockTag: number,
@@ -123,20 +157,90 @@ export async function readAaveQuoteInputs(
 
   // Verify the Protector before using the market addresses it returned.
   const version = await verifiedVersion(protector, blockTag, deployment);
+  const data = await readMarket(protector, inputs, blockTag, version, deadline);
+  if (version === AaveVersion.V3) return readLimits(inputs, data);
+
+  checkDeadline(deadline);
+  const [collateralReserveId, debtReserveId] = await Promise.all([
+    protector.collateralReserveId({ blockTag }),
+    protector.debtReserveId({ blockTag }),
+  ]);
+  return readLimits(inputs, data, { collateralReserveId, debtReserveId });
+}
+
+/** Load shared data only after the first eligible pair. Each poll owns its own block and caches. */
+async function readMarket(
+  protector: AavePositionProtector,
+  first: AaveQuoteInputs,
+  blockTag: number,
+  version: AaveVersion,
+  deadline: number
+) {
+  checkDeadline(deadline);
   const borrower = await protector.borrower({ blockTag });
-  const { provider } = protector;
-  const { collateralToken, debtToken, market } = inputs.config;
-  // V3 and V4 both use a V3 Pool for the flash loan.
-  const lender = AaveV3Pool__factory.connect(inputs.flashLender, provider);
-  /** Returns the maximum flash loan in base units of the debt token. */
-  const readFlashLiquidity = () =>
-    flashLoanLiquidity(lender, debtToken, blockTag);
+
+  const { market } = first.config;
+  const pool = (address: string) =>
+    poolReads(
+      AaveV3Pool__factory.connect(address, protector.provider),
+      blockTag,
+      deadline
+    );
+  const lender = pool(first.flashLender);
+  checkDeadline(deadline);
+  const shared = { borrower, lender, deadline };
+  // Start the first pair's cached lender check alongside the market reads.
+  const debtToken = first.config.debtToken;
+  if (version === AaveVersion.V4) {
+    const [portfolio] = await Promise.all([
+      readV4Portfolio(protector, market, borrower, blockTag, deadline),
+      lender.flags(debtToken),
+    ]);
+    return { ...shared, version, portfolio } as const;
+  }
+
+  // The Pool's average threshold loses precision. Recover adjusted collateral from the health factor.
+  const source = market === first.flashLender ? lender : pool(market);
+  const { pool: v3, liquidity } = source;
+  const index = cached((token) =>
+    v3.getReserveNormalizedVariableDebt(token, { blockTag })
+  );
+  const [{ totalDebtBase, healthFactor }, zeroLtv] = await Promise.all([
+    v3.getUserAccountData(borrower, { blockTag }),
+    zeroLtvCollateral(source, borrower),
+    lender.flags(debtToken),
+    index(debtToken),
+  ]);
+  const debt = totalDebtBase.toBigInt();
+  // V3 rounds the WAD division half up, then floors the division by 10,000. Invert both for a lower bound.
+  const numerator = healthFactor.toBigInt() * debt * BPS - debt / 2n;
+  const weighted = numerator > 0n ? ceilDiv(numerator, 10n ** 18n) : 0n;
+  const account = { debt, weighted, zeroLtv, healthFactor };
+  return { ...shared, version, account, index, liquidity } as const;
+}
+
+/** Apply the selected pair to the same verified market and lender throughout a poll. */
+async function readLimits(
+  inputs: AaveQuoteInputs,
+  shared: Awaited<ReturnType<typeof readMarket>>,
+  pair?: { collateralReserveId: BigNumber; debtReserveId: BigNumber }
+): Promise<AaveQuoteInputs> {
+  const { version, borrower, lender, deadline } = shared;
+  const { collateralToken, debtToken } = inputs.config;
+  if (inputs.flashLender !== lender.pool.address)
+    throw new AaveInputError(AaveInputIssue.ReservePairChanged);
+  checkDeadline(deadline);
+  const flags = await lender.flags(debtToken);
+  checkDeadline(deadline);
+  const enabled =
+    flags & ACTIVE && !(flags & PAUSED) && flags & FLASH_LOANS_ENABLED;
+  const flash = () => (enabled ? lender.liquidity(debtToken) : 0n);
 
   if (version === AaveVersion.V4) {
-    // V4 counts collateral and debt across the whole account.
+    if (!pair) throw new AaveInputError(AaveInputIssue.InvalidReserveIds);
     const [flashLiquidity, { portfolio, ...limits }] = await Promise.all([
-      readFlashLiquidity(),
-      portfolioLimits(protector, inputs.config, borrower, blockTag, deadline),
+      flash(),
+      shared.portfolio({ ...pair, collateralToken, debtToken }),
     ]);
     return {
       ...inputs,
@@ -145,12 +249,24 @@ export async function readAaveQuoteInputs(
     };
   }
 
-  // The borrower's V3 Pool sets the withdrawal limit and debt index. A different Pool may provide the flash loan.
-  const pool = AaveV3Pool__factory.connect(market, provider);
+  const { position } = inputs;
+  const { weighted, debt, zeroLtv, healthFactor } = shared.account;
+  const collateral =
+    (position.collateralBalance.toBigInt() *
+      inputs.collateralOraclePrice.toBigInt()) /
+    10n ** BigInt(inputs.collateralDecimals);
+  const selectedDebt = ceilDiv(
+    position.debt.toBigInt() * inputs.debtOraclePrice.toBigInt(),
+    10n ** BigInt(inputs.debtDecimals)
+  );
+  if (debt < selectedDebt || !healthFactor.eq(position.healthFactor))
+    throw new AaveInputError(AaveInputIssue.ReservePairChanged);
+  const other = weighted - collateral * BigInt(position.collateralFactorBps);
+  const canWithdraw = zeroLtv.size === 0 || zeroLtv.has(collateralToken);
   const [flashLiquidity, collateralLiquidity, index] = await Promise.all([
-    readFlashLiquidity(),
-    poolLiquidity(pool, collateralToken, blockTag),
-    pool.getReserveNormalizedVariableDebt(debtToken, { blockTag }),
+    flash(),
+    canWithdraw ? shared.liquidity(collateralToken) : 0n,
+    shared.index(debtToken),
   ]);
   if (index.isZero()) throw new AaveInputError(AaveInputIssue.InvalidDebtIndex);
 
@@ -158,6 +274,10 @@ export async function readAaveQuoteInputs(
   const debtRoundingBuffer = ceilDiv(index.toBigInt(), RAY);
   return {
     ...inputs,
+    v3Totals: {
+      otherAdjustedCollateral: other > 0n ? other / BPS : 0n,
+      otherDebt: debt - selectedDebt,
+    },
     limits: {
       version,
       borrower,
