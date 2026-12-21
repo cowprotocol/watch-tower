@@ -533,6 +533,9 @@ it.each([false, true])("resends the same UID (partial %s)", async (partial) => {
   const original = f.rule().aave?.attempt;
   expect(original?.state).toBe(AttemptState.Pending);
   expect(original?.payload?.partiallyFillable).toBe(partial);
+  expect(f.sendOrder.mock.calls[0][0].fullBalanceCheck).toBe(
+    partial ? true : undefined
+  );
   expect(original?.terms.partial !== undefined).toBe(partial);
   expect(ethers.utils.hexDataLength(f.sign.mock.calls[0][2])).toBe(6 * 32);
   expect(original?.payload?.appData).toContain("aave-protection-poc");

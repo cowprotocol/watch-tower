@@ -79,6 +79,8 @@ export async function prepareAaveOrder(
   const payload: OrderCreation = {
     ...order,
     from: owner,
+    // Simulate the full order because the Protector only gets collateral during settlement.
+    ...(order.partiallyFillable && { fullBalanceCheck: true }),
     appData: quote.appData,
     appDataHash: order.appData,
     quoteId: quote.quoteId,
