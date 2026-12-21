@@ -18,8 +18,7 @@ beforeEach(() => {
 afterEach(() => jest.restoreAllMocks());
 
 /** Creates a pending repayment order with a mock registry and Orderbook. */
-function fixture() {
-  const attempt = pendingAttempt(uid, validTo);
+function fixture(attempt = pendingAttempt(uid, validTo)) {
   const rule = { tx: "registered" } as ConditionalOrder;
   const write = jest.fn().mockResolvedValue(undefined);
   const sendOrder = jest.fn().mockResolvedValue(uid);
@@ -78,6 +77,23 @@ it.each(["write fails", "new registration", "deadline", "validity"] as const)(
     expect(f.rule.aave?.attempt).toBeUndefined();
   }
 );
+
+it("keeps the full balance check when resubmitting a saved partial order", async () => {
+  const attempt = pendingAttempt(uid, validTo, true);
+  attempt.payload.fullBalanceCheck = true;
+  const payload = { ...attempt.payload };
+  const first = fixture(attempt);
+  first.sendOrder.mockRejectedValueOnce(Error("lost response"));
+  await first.submit();
+
+  const saved = first.rule.aave?.attempt;
+  if (saved?.state !== AttemptState.Pending)
+    throw Error("Expected pending order");
+  const retry = fixture(saved);
+  await retry.submit();
+  expect(first.sendOrder.mock.calls[0][0]).toEqual(payload);
+  expect(retry.sendOrder.mock.calls[0][0]).toEqual(payload);
+});
 
 it.each([
   ["lost reply", Error("lost response")],
