@@ -715,6 +715,7 @@ async function pollContractForEvents(
   const topic = ethers.utils.id(eventName);
 
   const logs = await provider.getLogs({
+    address: composableCow.address,
     fromBlock,
     toBlock,
     topics: [topic],
