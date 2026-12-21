@@ -35,8 +35,11 @@ const AAVE_SIGNATURE_GAS = 150_000;
 const appDataSdk = new AppDataSdk();
 
 const pairErrors = new Set<string>([
-  ...Object.values(PriceEstimationError.errorType),
-  // The SDK doesn't include these pricing errors yet.
+  PriceEstimationError.errorType.QUOTE_NOT_VERIFIED,
+  PriceEstimationError.errorType.UNSUPPORTED_TOKEN,
+  PriceEstimationError.errorType.NO_LIQUIDITY,
+  PriceEstimationError.errorType.UNSUPPORTED_ORDER_TYPE,
+  // SDK 9 doesn't include these pricing errors.
   "InsufficientLiquidity",
   "TokenTemporarilySuspended",
   "TradingOutsideAllowedWindow",
