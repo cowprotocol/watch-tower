@@ -88,5 +88,10 @@ export async function prepareAaveOrder(
     signingScheme: SigningScheme.EIP1271,
     signature,
   };
+  if (order.partiallyFillable) {
+    // The Protector gets the sell tokens during settlement. Ask the Orderbook
+    // to simulate the full order even when the Protector's balance is zero.
+    payload.fullBalanceCheck = true;
+  }
   return { ok: true as const, payload, order };
 }

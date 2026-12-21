@@ -86,6 +86,8 @@ it.each([
     }
     if (!result.ok) throw Error(result.reason);
     expect(result.order.partiallyFillable).toBe(partiallyFillable);
+    if (partiallyFillable) expect(result.payload.fullBalanceCheck).toBe(true);
+    else expect(result.payload).not.toHaveProperty("fullBalanceCheck");
     expect(result.payload).toMatchObject({
       from: owner,
       signature: "0x12",

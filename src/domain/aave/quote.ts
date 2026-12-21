@@ -212,9 +212,8 @@ async function fetchProtectionQuote(
   const isBuy = sellBudget === undefined;
   const buyAmount = loanRepayment(principal, inputs.flashLoanFeeBps.toBigInt());
 
-  // The driver uses full-order hints only when solution.flashloans is absent.
-  // For a partial fill, the solver must supply a loan for this order, cap the
-  // principal at the remaining debt and fit principal plus premium in the executed BUY.
+  // Every fill shares the same signed appData, so the hint covers the full loan.
+  // The Protector caps each loan so the fill pays back both principal and premium.
   const document = await appDataSdk.generateAppDataDoc({
     appCode: "aave-protection-poc",
     metadata: {
