@@ -16,7 +16,6 @@ export enum AaveInputIssue {
   TargetAlreadyMet = "The latest Aave collateral factor already meets the target. Refresh the position collateral configuration before selling.",
   InsufficientCollateral = "Aave collateral approval or supply cannot cover the target",
   UnreachableTarget = "Aave target health factor is unreachable even at the Aave oracle price",
-  QuoteTimeout = "Aave flash-loan quote budget elapsed",
   UnknownQuoteRejection = "Unrecognized Orderbook pricing rejection. Resume with the next pair.",
   InconsistentQuote = "CoW returned an inconsistent flash-loan quote",
 }
@@ -48,6 +47,7 @@ export enum QuoteError {
   TARGET_MISSED = "TARGET_MISSED",
   INSUFFICIENT_PROCEEDS = "INSUFFICIENT_PROCEEDS",
   QUOTE_UNAVAILABLE = "QUOTE_UNAVAILABLE",
+  QUOTE_TIMEOUT = "QUOTE_TIMEOUT",
   INVALID_PREVIEW = "INVALID_PREVIEW",
 }
 
@@ -61,6 +61,7 @@ const reasons: Record<QuoteError, string> = {
   INSUFFICIENT_PROCEEDS:
     "SELL quote cannot cover the flash loan and premium within the collateral budget",
   QUOTE_UNAVAILABLE: "No usable quote for the selected repayment",
+  QUOTE_TIMEOUT: "Aave flash-loan quote budget elapsed",
   INVALID_PREVIEW: "Aave signed order does not match the quote",
 };
 

@@ -123,7 +123,11 @@ function marketReader(
     ...protector.interface.fragments,
     ...adapter.createInterface().fragments,
   ]);
-  const quoteInputs = jest.fn(() => [v4 ? [inputs, inputs] : [inputs]]);
+  const second = {
+    ...inputs,
+    pair: { collateralToken: address(12), debtToken: buy },
+  };
+  const quoteInputs = jest.fn(() => [v4 ? [inputs, second] : [inputs]]);
   serve(protector.address, abi, {
     getConfig: () => [
       inputs.config,
@@ -176,7 +180,7 @@ function marketReader(
         const id = reserveId.toNumber();
         return [
           {
-            underlying: id === 1 ? buy : sell,
+            underlying: [sell, buy, second.pair.collateralToken][id],
             hub: id === 1 ? debtHub : collateralHub,
             assetId: id,
             decimals: 2,
@@ -294,7 +298,11 @@ it("values all V4 positions with refreshed collateral factors and reads each sel
     collateralLiquidity: 46n,
     debtRoundingBuffer: 3n,
   });
-  expect((await read(1)).portfolio).toMatchObject({
+  const second = await read(1);
+  expect(second.pair.collateralToken).toBe(
+    ethers.utils.getAddress(address(12))
+  );
+  expect(second.portfolio).toMatchObject({
     collateralReserveId: "2",
     otherAdjustedCollateral: 270n,
     otherDebt: 87n,

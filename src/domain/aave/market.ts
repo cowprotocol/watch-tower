@@ -224,7 +224,6 @@ async function readMarket(
     return { ...shared, version, portfolio } as const;
   }
 
-  // The Pool's average threshold loses precision. Recover adjusted collateral from the health factor.
   const source = market === first.flashLender ? lender : pool(market);
   const { pool: v3, liquidity } = source;
   const index = cached((token) =>
@@ -237,10 +236,11 @@ async function readMarket(
     index(debtToken, deadline),
   ]);
   const debt = totalDebtBase.toBigInt();
-  // V3 rounds the WAD division half up, then floors the division by 10,000. Invert both for a lower bound.
+  // The Pool rounds its average threshold. Undo the health factor's rounding to bound weighted collateral from below.
   const numerator = healthFactor.toBigInt() * debt * BPS - debt / 2n;
-  const weighted = numerator > 0n ? ceilDiv(numerator, 10n ** 18n) : 0n;
-  const account = { debt, weighted, zeroLtv, healthFactor };
+  const weightedCollateral =
+    numerator > 0n ? ceilDiv(numerator, 10n ** 18n) : 0n;
+  const account = { debt, weightedCollateral, zeroLtv, healthFactor };
   return { ...shared, version, account, index, liquidity } as const;
 }
 
@@ -276,7 +276,7 @@ async function readLimits(
   }
 
   const { position } = inputs;
-  const { weighted, debt, zeroLtv, healthFactor } = shared.account;
+  const { weightedCollateral, debt, zeroLtv, healthFactor } = shared.account;
   const collateral =
     (position.collateralBalance.toBigInt() *
       inputs.collateralOraclePrice.toBigInt()) /
@@ -287,7 +287,8 @@ async function readLimits(
   );
   if (debt < selectedDebt || !healthFactor.eq(position.healthFactor))
     throw new AaveInputError(AaveInputIssue.ReservePairChanged);
-  const other = weighted - collateral * BigInt(position.collateralFactorBps);
+  const otherWeightedCollateral =
+    weightedCollateral - collateral * BigInt(position.collateralFactorBps);
   const canWithdraw = zeroLtv.size === 0 || zeroLtv.has(collateralToken);
   const [flashLiquidity, collateralLiquidity, index] = await Promise.all([
     flash(),
@@ -301,7 +302,8 @@ async function readLimits(
   return {
     ...inputs,
     v3Totals: {
-      otherAdjustedCollateral: other > 0n ? other / BPS : 0n,
+      otherAdjustedCollateral:
+        otherWeightedCollateral > 0n ? otherWeightedCollateral / BPS : 0n,
       otherDebt: debt - selectedDebt,
     },
     limits: {

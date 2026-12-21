@@ -93,7 +93,10 @@ export async function trackOrder(
     );
   }
 
-  const inputs = await poll.readInputs();
+  const inputs =
+    tracked.state === AttemptState.Accepted
+      ? await poll.readInputs()
+      : undefined;
   // The borrower's health factor can fall below the trigger again before the order expires.
   if (blockTimestamp <= tracked.validTo) {
     if (!inputs?.needsProtection || !inputs.limits)
@@ -181,7 +184,6 @@ function recordExpiry(
 ) {
   const { terms, uid } = tracked;
   if (
-    tracked.state !== AttemptState.Accepted ||
     !inputs?.needsProtection ||
     terms.position.market !== inputs.config.market ||
     terms.sellToken !== inputs.pair.collateralToken ||

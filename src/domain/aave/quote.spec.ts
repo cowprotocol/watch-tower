@@ -554,7 +554,7 @@ it("does not use a valid WBTC rate probe if the smaller BUY fails", async () => 
     .mockRejectedValueOnce(new TimeoutError("quote", 1000))
     .mockRejectedValueOnce(new TimeoutError("SELL fallback", 1000));
   const result = await quote(api, inputs);
-  expect(result.ok).toBe(false);
+  expect(result).toMatchObject({ ok: false, code: QuoteError.QUOTE_TIMEOUT });
   expect(api.getQuote.mock.calls.map(([r]) => r.kind)).toEqual([
     OrderKind.BUY,
     OrderKind.BUY,

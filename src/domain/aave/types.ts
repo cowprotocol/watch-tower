@@ -62,7 +62,7 @@ export type AaveOrderAttempt =
 export type AaveRuleState = {
   /** The market address from the last position read for the current registration. */
   currentMarket?: string;
-  /** First unchecked candidate when the preceding poll ran out of time. */
+  /** Index where the next poll starts checking pairs. */
   nextPair?: number;
   attempt?: AaveOrderAttempt;
   /** ID of the last accepted order that expired unfilled while the borrower still needed protection. */

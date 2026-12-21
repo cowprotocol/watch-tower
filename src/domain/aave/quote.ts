@@ -46,7 +46,7 @@ const pairErrors = new Set<string>([
 /** Only pair-specific pricing errors allow another quote. Service failures and invalid replies stop the poll. */
 function unavailablePair(error: unknown) {
   if (error instanceof TimeoutError)
-    return quoteFailure(QuoteError.QUOTE_UNAVAILABLE, error.message);
+    return quoteFailure(QuoteError.QUOTE_TIMEOUT, error.message);
   if (
     error instanceof OrderBookApiError &&
     [400, 404].includes(error.response.status)
@@ -117,11 +117,13 @@ export async function quoteAaveProtection(
     buyDeadline
   ).catch(unavailablePair);
   if (buyResult.ok || !inputs.portfolio) return buyResult;
+  const buyTimedOut = buyResult.code === QuoteError.QUOTE_TIMEOUT;
 
   // The SELL quote tells us how many debt tokens the available collateral would buy. We use that rate for the original loan amount.
   const buy = loanRepayment(principal, inputs.flashLoanFeeBps.toBigInt());
   const budget = sizing.sellBudget(buy);
-  if (budget <= 0n) return quoteFailure(QuoteError.PAIR_UNREACHABLE);
+  if (budget <= 0n)
+    return buyTimedOut ? buyResult : quoteFailure(QuoteError.PAIR_UNREACHABLE);
   try {
     const { swap, ...quote } = await fetchProtectionQuote(
       request,
@@ -131,6 +133,7 @@ export async function quoteAaveProtection(
     );
     const priced = sizing.priceBuyFromSell(principal, buy, swap);
     if (!priced.ok) {
+      if (buyTimedOut) return buyResult;
       // When the SELL buys too little, the earlier BUY error may explain why the borrower can't reach the target health factor.
       return priced.code === QuoteError.INSUFFICIENT_PROCEEDS &&
         buyResult.code === QuoteError.PAIR_UNREACHABLE
@@ -145,10 +148,10 @@ export async function quoteAaveProtection(
       ...checks,
     };
   } catch (error) {
-    const sellFailure = unavailablePair(error).reason;
+    const sellFailure = unavailablePair(error);
     return quoteFailure(
-      QuoteError.QUOTE_UNAVAILABLE,
-      `BUY quote failed (${buyResult.reason}). SELL fallback failed (${sellFailure}).`
+      buyTimedOut ? buyResult.code : sellFailure.code,
+      `BUY quote failed (${buyResult.reason}). SELL fallback failed (${sellFailure.reason}).`
     );
   }
 }
@@ -285,7 +288,7 @@ async function fetchProtectionQuote(
 
   // Time spent building appData counts toward the quote deadline.
   const remaining = deadline - Date.now();
-  if (remaining <= 0) throw new AaveInputError(AaveInputIssue.QuoteTimeout);
+  if (remaining <= 0) throw new TimeoutError("Aave flash-loan quote", 0);
 
   const {
     id: quoteId,

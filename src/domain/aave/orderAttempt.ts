@@ -31,6 +31,8 @@ import {
 
 /** The order, timing and chain services needed to submit a repayment or check an earlier submission. */
 type AttemptPoll = {
+  /** Pair to try if the first submission definitively rejects a token. */
+  nextPair?: number;
   /** The registered conditional order that holds the current repayment attempt. */
   rule: ConditionalOrder;
   /** Timestamp of the block being polled, in Unix seconds. */
@@ -115,12 +117,14 @@ enum Submission {
 
 /** Sends the saved request once. A missing reply leaves the order pending so the next poll can look up the original ID. */
 async function postSavedOrder(
-  { context, blockTimestamp, metricLabels: labels, deadline }: AttemptPoll,
+  poll: AttemptPoll,
   aave: AaveRuleState,
   attempt: PendingAttempt,
   kind: Submission
 ): Promise<PollResultErrors> {
+  const { context, blockTimestamp, metricLabels: labels, deadline } = poll;
   const { uid, validTo, payload } = attempt;
+  const registration = poll.rule.tx;
   /** Counts Orderbook errors by status and type when metric labels are available. */
   function recordError(status: string, type = "Unknown") {
     if (labels)
@@ -185,6 +189,12 @@ async function postSavedOrder(
 
     // A rejected first submission leaves no live order to track.
     delete aave.attempt;
+    if (
+      type === errors.UNSUPPORTED_TOKEN &&
+      poll.nextPair !== undefined &&
+      poll.rule.tx === registration
+    )
+      aave.nextPair = poll.nextPair;
     return retryAt(
       orderBookTime(blockTimestamp) + DEFAULT_ORDERBOOK_RETRY_SECONDS,
       reason

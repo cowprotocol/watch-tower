@@ -9,9 +9,14 @@ import {
 } from "../../types";
 import { getLogger, metrics, TimeoutError } from "../../utils";
 import { orderBookTime, retryAfterEpoch } from "../orderbook/recovery";
-import { readAavePairs } from "./market";
+import { readAavePairs, type AaveQuoteInputs } from "./market";
 import { retry, retryAt, stop, submitOrder } from "./orderAttempt";
-import { AaveInputError, AaveInputIssue, aaveErrorReason } from "./outcome";
+import {
+  AaveInputError,
+  AaveInputIssue,
+  aaveErrorReason,
+  QuoteError,
+} from "./outcome";
 import { prepareAaveOrder } from "./preview";
 import { quoteAaveProtection } from "./quote";
 import { AAVE_REQUEST_TIMEOUT_MS } from "./request";
@@ -28,7 +33,6 @@ const MS_PER_SECOND = 1_000;
 const pairIssues = new Set([
   AaveInputIssue.InsufficientCollateral,
   AaveInputIssue.UnreachableTarget,
-  AaveInputIssue.QuoteTimeout,
 ]);
 
 type Pairs = Awaited<ReturnType<typeof readAavePairs>>;
@@ -155,14 +159,14 @@ export async function pollAaveProtection(
 }
 
 /** Returns the first viable repayment. Only a failure specific to this pair permits trying the next one. */
-export async function selectAaveRepayment(
-  api: Parameters<typeof quoteAaveProtection>[0],
-  owner: string,
-  validTo: number,
+async function selectAaveRepayment(
   { pairs, read }: Pairs,
   deadline: number,
-  start = 0,
-  quotePair = quoteAaveProtection
+  start: number,
+  quotePair: (
+    inputs: AaveQuoteInputs,
+    budget: number
+  ) => ReturnType<typeof quoteAaveProtection>
 ) {
   const unavailable = (reason: string, nextPair?: number) => ({
     ok: false as const,
@@ -170,6 +174,7 @@ export async function selectAaveRepayment(
     nextPair,
   });
   let reason = "";
+  let retryPair: number | undefined;
   let checked = 0;
   for (; checked < pairs.length && Date.now() < deadline; checked++) {
     const index = (start + checked) % pairs.length;
@@ -190,17 +195,20 @@ export async function selectAaveRepayment(
             : "The selected pair is unavailable. Check its supply, debt, permissions and market status.";
         continue;
       }
-      const quote = await quotePair(api, owner, validTo, inputs, budget);
+      const quote = await quotePair(inputs, budget);
       if (quote.ok) {
         checked++;
-        return { ok: true as const, inputs, limits, quote, checked };
+        return { ok: true as const, inputs, limits, quote, checked, index };
       }
+      // Retry a timed-out pair first if earlier quotes cut its time short.
+      if (quote.code === QuoteError.QUOTE_TIMEOUT && checked > 0)
+        retryPair ??= index;
       reason = quote.reason;
     } catch (error) {
       if (error instanceof TimeoutError) break;
       // A service failure stops this poll. Resume at the interrupted pair after backoff.
       if (!(error instanceof AaveInputError))
-        return { ...unavailable(aaveErrorReason(error), index), error };
+        return { ok: false as const, error, nextPair: index };
       // An unfamiliar rejection ends this scan, but must not pin every poll to the same pair.
       if (error.issue === AaveInputIssue.UnknownQuoteRejection)
         return unavailable(error.message, (index + 1) % pairs.length);
@@ -214,7 +222,12 @@ export async function selectAaveRepayment(
       `Aave polling budget elapsed after checking ${checked} of ${pairs.length} pairs.`,
       (start + Math.max(checked, 1)) % pairs.length
     );
-  return unavailable(reason);
+  if (pairs.length === 1) return unavailable(reason);
+  const last = (start + checked - 1) % pairs.length;
+  return unavailable(
+    `Checked ${checked} pairs. Pair ${last + 1} failed. ${reason}`,
+    retryPair
+  );
 }
 
 /** Gets a quote and checks the signed repayment. A live poll submits it only if the registration is unchanged and no other repayment could compete. */
@@ -236,13 +249,19 @@ async function quoteAndSubmit(
 
   const time = metrics.orderTimer(context.chainId);
   const selected = await selectAaveRepayment(
-    context.orderBookApi,
-    owner,
-    blockTimestamp + AAVE_ORDER_VALIDITY_SECONDS,
     snapshot,
     deadline,
-    rule.aave?.nextPair,
-    (...args) => time("quote", quoteAaveProtection, ...args)
+    rule.aave?.nextPair ?? 0,
+    (inputs, budget) =>
+      time(
+        "quote",
+        quoteAaveProtection,
+        context.orderBookApi,
+        owner,
+        blockTimestamp + AAVE_ORDER_VALIDITY_SECONDS,
+        inputs,
+        budget
+      )
   );
   if (rule.tx !== registration)
     return retry("Aave registration changed while pricing");
@@ -328,7 +347,10 @@ async function quoteAndSubmit(
     );
 
   (rule.aave ??= {}).currentMarket = config.market;
-  return submitOrder(poll, {
+  const count = snapshot.pairs.length;
+  const nextPair = count > 1 ? (selected.index + 1) % count : undefined;
+  const submission = { ...poll, nextPair };
+  return submitOrder(submission, {
     state: AttemptState.Pending,
     uid,
     validTo,

@@ -199,6 +199,18 @@ it.each([
   }
 );
 
+it("checks settlement without reading the position after an unconfirmed order expires", async () => {
+  const f = fixture(0);
+  f.rule.aave = { attempt: pendingAttempt(uid, validTo) };
+  jest
+    .spyOn(f.provider, "getBlock")
+    .mockResolvedValue({ timestamp: validTo } as ethers.providers.Block);
+  await f.poll(100, validTo + 60);
+  expect(f.call).toHaveBeenCalled();
+  expect(f.readInputs).not.toHaveBeenCalled();
+  expect(f.rule.aave.attempt).toBeUndefined();
+});
+
 it("skips the resend when the registration changes during the UID lookup", async () => {
   const f = fixture();
   f.rule.aave = { attempt: pendingAttempt(uid, validTo) };
