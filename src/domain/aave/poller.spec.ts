@@ -106,6 +106,9 @@ async function fixture({
   const replies = new Map(
     Object.entries({
       "quoteInputs()": input,
+      "getUserConfiguration(address)": () => encode("uint256", 2),
+      "getUserAccountData(address)": () =>
+        encode("uint256[6]", [0, 15_000_000_000, 0, 0, 0, state.healthFactor]),
       "borrower()": () => encode("address", borrower),
       // In a V3 reserve, bit 56 means active and bit 63 allows flash loans.
       "getConfiguration(address)": () =>
