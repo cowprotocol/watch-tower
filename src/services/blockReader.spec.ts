@@ -116,6 +116,40 @@ it("retries the same batch at the same block when the backend lacks the header",
   ]);
 });
 
+it.each([
+  [-32000, "header not found"],
+  [-32001, "Unknown block"],
+  [-32001, "block not found: 0x7b"],
+  [-32000, "block not found: 123"],
+  [-32000, "Block not found"],
+  [-32000, "block 123 is not executed (last executed: 122)"],
+] as const)("retries a lagging node (%i, %s)", async (code, message) => {
+  const error = { code, message };
+  const send = mockRpc()
+    .mockResolvedValueOnce(response({ ...missingHeader, error }))
+    .mockResolvedValueOnce(response(first));
+  await expect(
+    read(block, deadline(), (p) => p.getCode(address, block))
+  ).resolves.toBe("0x11");
+  expect(send).toHaveBeenCalledTimes(3);
+});
+
+it.each([
+  "block not found: 124",
+  "block not found: 0x7c",
+  "block 123 is not executed (last executed: 123)",
+  "pruned history unavailable",
+])("does not retry %s", async (message) => {
+  const error = { code: -32000, message };
+  const send = mockRpc().mockResolvedValueOnce(
+    response({ ...missingHeader, error })
+  );
+  await expect(
+    read(block, deadline(), (p) => p.getCode(address, block))
+  ).rejects.toThrow("rpc_error");
+  expect(send).toHaveBeenCalledTimes(2);
+});
+
 it("stops after one retry when a single read keeps returning unknown block", async () => {
   rpcReadFailures.reset();
   const send = mockRpc().mockImplementation(async () =>

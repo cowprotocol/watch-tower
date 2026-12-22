@@ -40,11 +40,38 @@ class ReadError extends Error {
 }
 
 /** Match only known missing-block errors. A revert message can contain the same words. */
-function isMissingBlock(error: { code?: unknown; message?: unknown } | null) {
+function isMissingBlock(
+  error: { code?: unknown; message?: unknown } | null,
+  blockTag: unknown
+) {
+  if (
+    (error?.code !== -32000 && error?.code !== -32001) ||
+    typeof error.message !== "string" ||
+    typeof blockTag !== "string"
+  )
+    return false;
+
+  const message = error.message.trim().toLowerCase();
+  const block = Number(blockTag);
+  switch (message) {
+    case "header not found": // Geth, Nethermind
+    case "unknown block":
+    case `block not found: ${blockTag}`: // Reth
+      return true;
+    case "block not found": // Besu
+    case `block not found: ${block}`: // Erigon
+      return error.code === -32000;
+  }
+
+  // Erigon can have the header before it has executed the block.
+  const lag = /^block (\d+) is not executed \(last executed: (\d+)\)$/.exec(
+    message
+  );
   return (
-    (error?.code === -32000 || error?.code === -32001) &&
-    typeof error.message === "string" &&
-    /^(header not found|unknown block)$/i.test(error.message.trim())
+    error.code === -32000 &&
+    lag !== null &&
+    Number(lag[1]) === block &&
+    Number(lag[2]) < block
   );
 }
 
@@ -64,7 +91,7 @@ function matchReplies(requests: RpcRequest[], data: unknown): string[] {
       if ("result" in reply) throw new ReadError("invalid_reply");
       if (
         requests[index].method === "eth_chainId" ||
-        !isMissingBlock(reply.error)
+        !isMissingBlock(reply.error, requests[index].params[1])
       )
         throw new ReadError("rpc_error");
       // A permanent error or malformed reply elsewhere in the batch must prevent a retry.
