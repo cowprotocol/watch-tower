@@ -33,6 +33,44 @@
           "pageSize": {
             "type": "integer"
           },
+          "aavePollingConcurrency": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991,
+            "description": "Maximum number of owners Watchtower can poll together. Defaults to one. Only owners whose orders all use the Aave handler can run together."
+          },
+          "aaveProtectionHandler": {
+            "type": "string",
+            "pattern": "^(?!0x0{40}$)0x[0-9a-fA-F]{40}$",
+            "description": "Address of the contract that builds Aave repayment orders on this chain. Without it, Aave polling stays off."
+          },
+          "aaveDeployments": {
+            "type": "object",
+            "description": "Each Protector address maps to its Aave version and the expected Keccak-256 hash of its runtime bytecode.",
+            "propertyNames": {
+              "pattern": "^0x[0-9a-fA-F]{40}$"
+            },
+            "additionalProperties": {
+              "type": "object",
+              "required": [
+                "version",
+                "codeHash"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "version": {
+                  "enum": [
+                    3,
+                    4
+                  ]
+                },
+                "codeHash": {
+                  "type": "string",
+                  "pattern": "^0x[0-9a-fA-F]{64}$"
+                }
+              }
+            }
+          },
           "filterPolicy": {
             "type": "object",
             "properties": {

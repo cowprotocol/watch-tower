@@ -23,7 +23,11 @@ import {
 import { ethers } from "ethers";
 import { BytesLike } from "ethers/lib/utils";
 
-import { ChainContext } from "../../services";
+import {
+  ChainContext,
+  RPC_TIMEOUT_MS,
+  WATCHDOG_TIMEOUT_DEFAULT_SECS,
+} from "../../services/chain";
 import { ConditionalOrder, OrderStatus } from "../../types";
 
 import {
@@ -36,7 +40,7 @@ import {
   TimeoutError,
   withTimeout,
 } from "../../utils";
-import { handlerFor } from "../handlers";
+import { handlerFor, type OrderHandler } from "../handlers";
 import { badOrder, policy } from "./filtering";
 import { pollConditionalOrder } from "./poll";
 
@@ -171,20 +175,36 @@ const TIMEOUT_ERROR_KEY = "Timeout";
  */
 export const ORDER_BOOK_API_TIMEOUT_MS = 40_000;
 
+/** Polling finished and the registry was saved, but one or more orders failed. */
+export class OrderPollError extends Error {}
+
+/** Reserve half the remaining watchdog window for other work and the registry write. */
+export function handlerPollDeadline(
+  watchdogTimeout = WATCHDOG_TIMEOUT_DEFAULT_SECS,
+  previousBlockTimestamp?: number
+) {
+  const now = Date.now();
+  const elapsed =
+    previousBlockTimestamp === undefined
+      ? 0
+      : Math.max(0, now - previousBlockTimestamp * 1000);
+  return (
+    now +
+    Math.min(RPC_TIMEOUT_MS, Math.max(0, watchdogTimeout * 1000 - elapsed) / 2)
+  );
+}
+
 /** Polls the selected owners' conditional orders and submits any orders they produce, unless this is a dry run. */
 export async function checkForAndPlaceOrder(
   context: ChainContext,
   block: ethers.providers.Block,
-  blockNumberOverride?: number,
-  blockTimestampOverride?: number
+  deadline?: number
 ) {
   const { chainId, registry, filterPolicy, addresses } = context;
   const isSelected = policy.selectedOwners(addresses);
   const { ownerOrders, numOrders, numOwners } = registry;
 
-  // During startup, use the latest block to check orders registered in earlier blocks.
-  const blockNumber = blockNumberOverride || block.number;
-  const blockTimestamp = blockTimestampOverride || block.timestamp;
+  const { number: blockNumber, timestamp: blockTimestamp } = block;
 
   let hasErrors = false;
   let ownerCounter = 0;
@@ -223,6 +243,15 @@ export async function checkForAndPlaceOrder(
       `Process owner ${ownerNumber}/${numOwners}. Owner=${owner}. Orders=${conditionalOrders.size}`
     );
 
+    // An owner that already went first must yield, even if it has more rules.
+    let hadFullTurn = false;
+    function deferIfOutOfTime(handler?: OrderHandler) {
+      if (!handler?.poll || deadline === undefined || Date.now() < deadline)
+        return false;
+      if (!hadFullTurn) handler.resumeOwner ??= owner;
+      return true;
+    }
+
     for (const conditionalOrder of conditionalOrders) {
       const orderNumber = ++orderCounter;
 
@@ -251,9 +280,8 @@ export async function checkForAndPlaceOrder(
 
       const logOrderDetails = `Processing order ${orderNumber}/${numOrders} with ID ${conditionalOrder.id} from TX ${conditionalOrder.tx} with params:`;
 
-      const hints = context.dryRun
-        ? handlerFor(context, conditionalOrder.params.handler)?.previewHints
-        : undefined;
+      const handler = handlerFor(context, conditionalOrder.params.handler);
+      const hints = context.dryRun ? handler?.previewHints : undefined;
       let lastHint = conditionalOrder.pollResult?.result;
       if (hints) {
         // An edit keeps the same object. Ignore the preview's next poll time if the registration transaction changed.
@@ -309,6 +337,9 @@ export async function checkForAndPlaceOrder(
         continue;
       }
 
+      if (deferIfOutOfTime(handler)) continue;
+      hadFullTurn ||= updatedCount === 0;
+
       log.info(`${logOrderDetails}`, conditionalOrder.params);
 
       const registrationTx = conditionalOrder.tx;
@@ -319,11 +350,15 @@ export async function checkForAndPlaceOrder(
         blockNumber,
         context,
         ownerNumber,
-        orderNumber
+        orderNumber,
+        deadline ?? handlerPollDeadline(context.watchdogTimeout)
       );
 
       // A new registration clears the old schedule. Ignore a late result that would put it back.
       if (registrationTx !== conditionalOrder.tx) continue;
+
+      if (pollResult.result === PollResultCode.TRY_NEXT_BLOCK)
+        deferIfOutOfTime(handler);
 
       if (hints) {
         hints.set(conditionalOrder, {
@@ -378,7 +413,17 @@ export async function checkForAndPlaceOrder(
     }
   }
 
-  for (const [owner, orders] of ownerOrders) {
+  // Rotate only after a timeout. Keep the registry and each owner's rule order intact.
+  const resume = context.orderHandler?.resumeOwner;
+  let owners: Iterable<[string, Set<ConditionalOrder>]> = ownerOrders;
+  if (resume && context.orderHandler) {
+    delete context.orderHandler.resumeOwner;
+    const entries = Array.from(ownerOrders);
+    const start = entries.findIndex(([owner]) => owner === resume);
+    if (start > 0)
+      owners = entries.slice(start).concat(entries.slice(0, start));
+  }
+  for (const [owner, orders] of owners) {
     // A previous run may have saved orders for owners outside the current `--only-owner` list.
     if (!isSelected(owner)) continue;
     const canRunTogether =
@@ -412,7 +457,9 @@ export async function checkForAndPlaceOrder(
   );
 
   if (hasErrors) {
-    throw Error(`At least one unexpected error processing conditional orders`);
+    throw new OrderPollError(
+      "At least one unexpected error processing conditional orders"
+    );
   }
 }
 
@@ -446,7 +493,8 @@ async function processConditionalOrder(
   blockNumber: number,
   context: ChainContext,
   ownerNumber: number,
-  orderNumber: number
+  orderNumber: number,
+  deadline: number
 ): Promise<PollResult> {
   const { provider, orderBookApi, dryRun, chainId } = context;
   const { handler } = conditionalOrder.params;
@@ -475,6 +523,7 @@ async function processConditionalOrder(
         rule: conditionalOrder,
         blockNumber,
         blockTimestamp,
+        deadline,
         computeUid: (order) => getOrderUid(chainId, order, owner),
         metricLabels,
       });

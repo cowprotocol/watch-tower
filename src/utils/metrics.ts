@@ -70,6 +70,14 @@ export const orderStageDuration = new client.Histogram({
   buckets: [0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30],
 });
 
+/** Age of the block in seconds when Watchtower starts polling an Aave order. Includes blocks processed during catch-up. */
+export const pollLagSeconds = new client.Histogram({
+  name: "watch_tower_poll_lag_seconds",
+  help: "Seconds from the block timestamp to the start of an Aave poll, including catch-up",
+  labelNames: ["chain_id"],
+  buckets: [0.5, 1, 2, 4, 8, 12, 24, 60, 300],
+});
+
 /** Order steps that get separate timings. Preview checks the order from ComposableCoW. The signature check asks the Protector to verify it. */
 type OrderStage =
   | "position"

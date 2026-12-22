@@ -17,6 +17,30 @@ If running your own watch-tower instance, you will need the following:
 
 **NOTE**: The `pageSize` option is used to specify the number of blocks to fetch from the blockchain when querying historical events (`eth_getLogs`). The default is `5000`, which is the maximum number of blocks that can be fetched in a single request from Infura. If you are running the watch-tower against your own RPC, you may want to set this to `0` to fetch all blocks in one request, as opposed to paging requests.
 
+### Aave protection
+
+The borrower sets two health factors. The first tells Watchtower when to repay debt. The second is the target after repayment. The borrower's Protector contract registers a conditional order with ComposableCoW.
+
+#### Enable Aave polling on one chain
+
+1. Set `aaveProtectionHandler` to the address of the contract that builds repayment orders.
+2. Select the **Protector contract address** with `--only-owner`. If you omit that flag, set `ACCEPT` for each Protector in `filterPolicy.owners`. The Protector owns the conditional order. The borrower owns the Aave position.
+3. Add each Protector address to `aaveDeployments`. Set `version` to 3 or 4 and `codeHash` to the Keccak-256 hash of the Protector's deployed runtime bytecode. Watchtower checks that hash before requesting a quote.
+
+Allowlist the Protector **before the borrower registers**. Watchtower skips registrations from owners outside the allowlist. Adding a Protector later does not replay blocks already saved in the registry. If Watchtower skipped a registration, the borrower needs to register again after the operator updates the allowlist.
+
+Watchtower first checks whether it already submitted a repayment for this conditional order. If protection is needed and there's no saved order to track, it asks the Orderbook how much collateral the repayment will cost. A live poll checks for competing orders before submitting the signed repayment. A dry run skips tracking and stops after verifying the signed order.
+
+The handler decides whether a repayment can trade in parts. After a restart, Watchtower checks the saved order ID for fills. If a partial fill raises the health factor above the trigger, the remainder can trade if protection triggers again before expiry.
+
+`aavePollingConcurrency` sets the maximum number of owners Watchtower can poll together. It defaults to one. Only owners whose orders all use the Aave handler can run together. Watchtower checks each owner's orders in sequence.
+
+For HTTP polling, use an RPC endpoint that supports JSON-RPC batches. Watchtower checks the chain once per position read and groups calls for the same block. It cancels a request after two seconds or when the read deadline expires, whichever comes first.
+
+If time remains, Watchtower retries a timeout, network failure or HTTP 408, 502, 503 or 504 once. It skips the retry when the server sends `Retry-After`. These retries never send orders.
+
+The `/metrics` endpoint reports the delay from block time to the start of polling (`watch_tower_poll_lag_seconds`), time spent on each order stage (`watch_tower_order_stage_duration_seconds`), and RPC attempts and failures (`watch_tower_rpc_read_duration_seconds` and `watch_tower_rpc_read_failures_total`).
+
 ### Docker
 
 The preferred method of deployment is using `docker`. The watch-tower is available as a docker image on [GitHub](https://github.com/cowprotocol/watch-tower/pkgs/container/watch-tower). The tags available are:
