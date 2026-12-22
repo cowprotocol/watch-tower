@@ -8,6 +8,7 @@ import {
 import { ethers } from "ethers";
 import { TimeoutError } from "../../utils/timeout";
 
+import { apiError } from "../orderbook/fixtures/error";
 import { buyBook, response } from "./fixtures/orderbook";
 import { decodedQuoteInputs } from "./fixtures/quoteInputs";
 import { type AaveQuoteInputs } from "./market";
@@ -38,7 +39,8 @@ function snapshot({ config, position, ...rest }: InputOverrides = {}) {
     flashLoanFeeBps: 5,
     flashLender: market,
     ...rest,
-    config: { market, collateralToken: collateral, debtToken: debt, ...config },
+    config: { market, ...config },
+    pair: { collateralToken: collateral, debtToken: debt },
     position,
   });
   return {
@@ -59,6 +61,7 @@ function portfolio(overrides: InputOverrides = {}, otherDebt = 0n) {
   const base = snapshot(overrides);
   return {
     ...base,
+    v3Totals: undefined,
     limits: { ...base.limits, version: AaveVersion.V4, debtRoundingBuffer: 1n },
     portfolio: {
       collateralReserveId: "0",
@@ -165,7 +168,8 @@ it.each(["unavailable", "outside tolerance", "exaggerated SELL"] as const)(
     const api = {
       getQuote: jest.fn(async (request: OrderQuoteRequest) => {
         if ("buyAmountAfterFee" in request) {
-          if (scenario !== "outside tolerance") throw Error("NoLiquidity");
+          if (scenario !== "outside tolerance")
+            throw apiError(404, "NoLiquidity");
           // Selling twice the oracle cost breaches the floor at every loan size.
           return response(request, {
             buyAmount: request.buyAmountAfterFee,
@@ -214,17 +218,34 @@ it.each(["unavailable", "outside tolerance", "exaggerated SELL"] as const)(
   }
 );
 
+it.each([apiError(429), apiError(503), Error("offline")])(
+  "stops V4 pricing on an Orderbook failure %s",
+  async (error) => {
+    const api = buyBook();
+    api.getQuote.mockRejectedValue(error);
+    await expect(quote(api, portfolio())).rejects.toBe(error);
+    expect(api.getQuote).toHaveBeenCalledTimes(1);
+    api.getQuote.mockRejectedValueOnce(apiError(404, "NoLiquidity"));
+    await expect(quote(api, portfolio())).rejects.toBe(error);
+  }
+);
+
 const noLoan = snapshot();
 noLoan.limits.flashLiquidity = 0n;
 const noWithdrawal = portfolio();
 noWithdrawal.limits.collateralLiquidity = 0n;
 const tooMuchDebt = portfolio({}, parseUnits("100", 8).toBigInt());
+const tooMuchV3Debt = snapshot();
+tooMuchV3Debt.v3Totals.otherDebt = tooMuchDebt.portfolio.otherDebt;
+const dust = snapshot({ position: { collateralBalance: 1 } });
 const healthy = snapshot({ needsProtection: false });
 it.each([
   ["healthy", healthy, QuoteError.QUOTE_UNAVAILABLE],
   ["no lender cash", noLoan, QuoteError.LOAN_UNAVAILABLE],
+  ["rounding uses all collateral", dust, QuoteError.PAIR_UNREACHABLE],
   ["no withdrawal cash", noWithdrawal, QuoteError.PAIR_UNREACHABLE],
   ["other debt prevents recovery", tooMuchDebt, QuoteError.PAIR_UNREACHABLE],
+  ["other V3 debt", tooMuchV3Debt, QuoteError.PAIR_UNREACHABLE],
 ] as const)("skips the Orderbook when %s", async (_, inputs, code) => {
   const api = buyBook();
   expect(await quote(api, inputs)).toMatchObject({ ok: false, code });
@@ -370,10 +391,6 @@ it.each([
   [
     { flashLoanFeeBps: 0, position: { collateralFactorBps: 9600 } },
     "Refresh the position collateral configuration",
-  ],
-  [
-    { position: { collateralBalance: 1 } },
-    "collateral approval or supply cannot cover the target",
   ],
 ] as const)(
   "skips pricing an unusable position %o",
@@ -570,7 +587,7 @@ it("does not use a valid WBTC rate probe if the smaller BUY fails", async () => 
     .mockRejectedValueOnce(new TimeoutError("quote", 1000))
     .mockRejectedValueOnce(new TimeoutError("SELL fallback", 1000));
   const result = await quote(api, inputs);
-  expect(result.ok).toBe(false);
+  expect(result).toMatchObject({ ok: false, code: QuoteError.QUOTE_TIMEOUT });
   expect(api.getQuote.mock.calls.map(([r]) => r.kind)).toEqual([
     OrderKind.BUY,
     OrderKind.BUY,
@@ -733,3 +750,17 @@ it("prices a V4 refresh even when one unit of collateral costs many debt units",
   const result = await checkedQuote(api, input);
   expect(result.principal).toBe(wei("0.00194"));
 });
+
+it.each([apiError(429), apiError(503, undefined, "30")])(
+  "respects cooldowns during optional resizing (%s)",
+  async (error) => {
+    const api = oracleBook();
+    api.getQuote
+      .mockImplementationOnce(oracleBook().getQuote)
+      .mockRejectedValueOnce(error);
+    await expect(
+      quote(api, portfolio({ config: { maxOraclePriceDiscountBps: 2000 } }))
+    ).rejects.toBe(error);
+    expect(api.getQuote).toHaveBeenCalledTimes(2);
+  }
+);

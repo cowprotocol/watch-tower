@@ -29,13 +29,12 @@ export function sampleQuoteInputs({
     debtDecimals: 6,
     flashLender: AddressZero,
     flashLoanFeeBps: 0,
+    pair: { collateralToken: AddressZero, debtToken: AddressZero },
     ...overrides,
     config: {
       market: AddressZero,
       expiry: 0,
-      collateralToken: AddressZero,
       triggerHF: parseEther("1.10"),
-      debtToken: AddressZero,
       targetHF: parseEther("1.20"),
       maxOraclePriceDiscountBps: 300,
       ...config,
@@ -53,7 +52,7 @@ export function sampleQuoteInputs({
 }
 
 /** Encodes the Protector's reply as the bytes an RPC call to `quoteInputs` would return. */
-export function encodeQuoteInputs(inputs: QuoteInputs) {
+export function encodeQuoteInputs(inputs: QuoteInputs[]) {
   return protector.encodeFunctionResult("quoteInputs", [inputs]);
 }
 
@@ -63,6 +62,6 @@ export function decodedQuoteInputs(
 ): IAavePositionProtector.PositionQuoteDataStructOutput {
   return protector.decodeFunctionResult(
     "quoteInputs",
-    encodeQuoteInputs(sampleQuoteInputs(overrides))
-  )[0];
+    encodeQuoteInputs([sampleQuoteInputs(overrides)])
+  )[0][0];
 }

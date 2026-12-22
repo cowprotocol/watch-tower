@@ -25,7 +25,7 @@ type AttemptMetadata = {
   fromBlock: number;
   /** The signed trade limits and loan amount. Each token amount is a decimal string in base units. */
   terms: {
-    /** The borrower and market covered by the signed order, even after the Protector changes markets. */
+    /** The borrower, market and any V4 reserve IDs used when the order was created. */
     position: { borrower: string; market: string } & (
       | { version: AaveVersion.V3 }
       | {
@@ -62,6 +62,8 @@ export type AaveOrderAttempt =
 export type AaveRuleState = {
   /** The market address from the last position read for the current registration. */
   currentMarket?: string;
+  /** Index where the next poll starts checking pairs. */
+  nextPair?: number;
   attempt?: AaveOrderAttempt;
   /** ID of the last accepted order that expired unfilled while the borrower still needed protection. */
   previousMiss?: string;

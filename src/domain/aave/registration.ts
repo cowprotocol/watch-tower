@@ -47,7 +47,9 @@ export class AaveRegistration {
     stored.tx = tx;
     // The repayment threshold can change even when the conditional order ID stays the same.
     delete stored.pollResult;
-    // The new registration may cover another market. Read its address again on the next poll.
-    if (stored.aave) delete stored.aave.currentMarket;
+    if (stored.aave) {
+      delete stored.aave.currentMarket;
+      delete stored.aave.nextPair;
+    }
   }
 }
