@@ -12,7 +12,6 @@ import { checkForAndPlaceOrder } from "../domain/polling";
 import { policy } from "../domain/polling/filtering";
 import {
   ComposableCoW,
-  ConditionalOrderCreatedEvent,
   ContextOptions,
   Multicall3,
   Multicall3__factory,
@@ -21,6 +20,9 @@ import {
 } from "../types";
 import {
   composableCowContract,
+  ConditionalOrderCreatedLog,
+  decodeConditionalOrderCreatedLog,
+  getConditionalOrderCreatedTopics,
   getLogger,
   isRunningInKubernetesPod,
   LoggerWithMethods,
@@ -314,7 +316,7 @@ export class ChainContext {
 
         // Get relevant block numbers to process (the ones with relevant events)
         const eventsByBlock = events.reduce<
-          Record<number, ConditionalOrderCreatedEvent[]>
+          Record<number, ConditionalOrderCreatedLog[]>
         >((acc, event) => {
           const events = acc[event.blockNumber];
           if (events) {
@@ -578,7 +580,7 @@ export class ChainContext {
 async function processBlockEvent(
   context: ChainContext,
   block: providers.Block,
-  events: ConditionalOrderCreatedEvent[],
+  events: ConditionalOrderCreatedLog[],
   blockNumberOverride?: number,
   blockTimestampOverride?: number
 ) {
@@ -677,7 +679,7 @@ async function processBlockAndPersist(params: {
   context: ChainContext;
   block?: providers.Block;
   blockNumber: number;
-  events: ConditionalOrderCreatedEvent[];
+  events: ConditionalOrderCreatedLog[];
   currentBlock?: providers.Block;
   log: LoggerWithMethods;
   provider: ethers.providers.Provider;
@@ -703,41 +705,27 @@ async function processBlockAndPersist(params: {
   }
 }
 
-async function pollContractForEvents(
+export async function pollContractForEvents(
   fromBlock: number,
   toBlock: number | "latest",
-  context: ChainContext,
-  log: LoggerWithMethods
-): Promise<ConditionalOrderCreatedEvent[]> {
-  const { provider, chainId, addresses } = context;
-  const composableCow = composableCowContract(provider, chainId);
-  const eventName = "ConditionalOrderCreated(address,(address,bytes32,bytes))";
-  const topic = ethers.utils.id(eventName);
+  context: Pick<ChainContext, "provider" | "addresses">,
+  log: Pick<LoggerWithMethods, "error">
+): Promise<ConditionalOrderCreatedLog[]> {
+  const { provider, addresses } = context;
 
   const logs = await provider.getLogs({
     fromBlock,
     toBlock,
-    topics: [topic],
+    topics: getConditionalOrderCreatedTopics(addresses),
   });
 
-  return logs.reduce<ConditionalOrderCreatedEvent[]>((acc, event) => {
+  return logs.reduce<ConditionalOrderCreatedLog[]>((acc, rpcLog) => {
     try {
-      const decoded = composableCow.interface.decodeEventLog(
-        topic,
-        event.data,
-        event.topics
-      ) as unknown as ConditionalOrderCreatedEvent;
-
-      if (!addresses || addresses.includes(decoded.args.owner)) {
-        acc.push({
-          ...decoded,
-          ...event,
-        });
-      }
+      acc.push(decodeConditionalOrderCreatedLog(rpcLog));
     } catch (error) {
       log.error(
         "Failed to decode ConditionalOrderCreated RPC log",
-        { fromBlock, toBlock, rpcLog: event },
+        { fromBlock, toBlock, rpcLog },
         error
       );
     }

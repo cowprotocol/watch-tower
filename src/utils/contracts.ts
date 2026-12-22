@@ -4,9 +4,13 @@ import {
   SupportedChainId,
 } from "@cowprotocol/cow-sdk";
 import { PollResultCode, PollResultErrors } from "@cowprotocol/sdk-composable";
-import { BigNumber, ethers } from "ethers";
+import { BigNumber, ethers, providers } from "ethers";
 import { metrics } from ".";
-import { ComposableCoW, ComposableCoW__factory } from "../types";
+import {
+  ComposableCoW,
+  ComposableCoW__factory,
+  ConditionalOrderCreatedEvent,
+} from "../types";
 import { getLogger } from "./logging";
 
 // Define an enum for the custom error revert hints that can be returned by the ComposableCoW's interfaces.
@@ -118,6 +122,46 @@ export function composableCowContract(
     COMPOSABLE_COW_CONTRACT_ADDRESS[chainId],
     provider
   );
+}
+
+const composableCowInterface = ComposableCoW__factory.createInterface();
+
+/**
+ * A `ConditionalOrderCreated` RPC log together with its decoded arguments.
+ *
+ * Unlike typechain's `ConditionalOrderCreatedEvent`, this doesn't claim to have
+ * the ethers `Event` helpers (`getBlock`, `removeListener`...), which logs
+ * returned by `provider.getLogs` don't have.
+ */
+export type ConditionalOrderCreatedLog = providers.Log &
+  Pick<ConditionalOrderCreatedEvent, "args">;
+
+/**
+ * Get the topics to filter `ConditionalOrderCreated` logs by.
+ * @param owners only match orders of these owners (any address casing). Matches every owner if not set.
+ */
+export function getConditionalOrderCreatedTopics(
+  owners?: string[]
+): (string | string[])[] {
+  return composableCowInterface.encodeFilterTopics("ConditionalOrderCreated", [
+    owners ?? null,
+  ]);
+}
+
+/**
+ * Decode a raw RPC log as a `ConditionalOrderCreated` event.
+ * @throws if the log is not a valid `ConditionalOrderCreated` event.
+ */
+export function decodeConditionalOrderCreatedLog(
+  log: providers.Log
+): ConditionalOrderCreatedLog {
+  const args = composableCowInterface.decodeEventLog(
+    "ConditionalOrderCreated",
+    log.data,
+    log.topics
+  ) as ConditionalOrderCreatedEvent["args"];
+
+  return { ...log, args };
 }
 
 /**

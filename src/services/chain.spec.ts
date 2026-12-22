@@ -1,10 +1,12 @@
-import { providers } from "ethers";
+import { ethers, providers } from "ethers";
+import { ComposableCoW__factory } from "../types";
 import {
   ChainSync,
   RPC_TIMEOUT_MS,
   WARM_UP_RPC_TIMEOUT_MS,
   getEventPollingRange,
   isReorg,
+  pollContractForEvents,
   watchdogSyncState,
 } from "./chain";
 
@@ -89,6 +91,72 @@ describe("getEventPollingRange", () => {
       );
     }
   );
+});
+
+describe("pollContractForEvents", () => {
+  const SAFE_A = "0xAb5801a7D398351b8bE11C439e05C5B3259aeC9B";
+  const SAFE_B = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045";
+  const COMPOSABLE_COW = "0xfdaFc9d1902f4e0b84f65F49f244b32b31013b74";
+
+  const iface = ComposableCoW__factory.createInterface();
+  const log = { error: jest.fn() };
+
+  const orderCreatedLog = (owner: string, blockNumber: number) => ({
+    ...iface.encodeEventLog(iface.getEvent("ConditionalOrderCreated"), [
+      owner,
+      [COMPOSABLE_COW, ethers.utils.hexZeroPad("0x01", 32), "0xc0de"],
+    ]),
+    address: COMPOSABLE_COW,
+    blockNumber,
+    blockHash: ethers.constants.HashZero,
+    transactionHash: ethers.constants.HashZero,
+    transactionIndex: 0,
+    logIndex: 0,
+    removed: false,
+  });
+
+  /** Poll a provider which applies the topics filter, as an RPC node does */
+  const poll = (rpcLogs: providers.Log[], addresses?: string[]) => {
+    const provider = new providers.JsonRpcProvider();
+    jest.spyOn(provider, "getLogs").mockImplementation(async (filter) => {
+      const { topics = [] } = await filter;
+      return rpcLogs.filter((rpcLog) =>
+        topics.every(
+          (topic, i) =>
+            topic === null || [topic].flat().includes(rpcLog.topics[i])
+        )
+      );
+    });
+    return pollContractForEvents(1, 10, { provider, addresses }, log);
+  };
+
+  beforeEach(() => log.error.mockClear());
+
+  it.each([
+    ["every owner when there is no filter", undefined, [SAFE_A, SAFE_B]],
+    ["a checksummed owner", [SAFE_A], [SAFE_A]],
+    ["a lowercase owner", [SAFE_A.toLowerCase()], [SAFE_A]],
+    ["several owners", [SAFE_A, SAFE_B.toLowerCase()], [SAFE_A, SAFE_B]],
+    ["no one if the owner has no orders", [COMPOSABLE_COW], []],
+  ])("returns the events of %s", async (_, addresses, expected) => {
+    const events = await poll(
+      [orderCreatedLog(SAFE_A, 1), orderCreatedLog(SAFE_B, 2)],
+      addresses
+    );
+
+    expect(events.map(({ args }) => args.owner)).toEqual(expected);
+    expect(log.error).not.toHaveBeenCalled();
+  });
+
+  it("logs and skips the events that can't be decoded", async () => {
+    const events = await poll([
+      { ...orderCreatedLog(SAFE_A, 1), data: "0x" },
+      orderCreatedLog(SAFE_B, 2),
+    ]);
+
+    expect(events.map(({ args }) => args.owner)).toEqual([SAFE_B]);
+    expect(log.error).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("watchdogSyncState", () => {
