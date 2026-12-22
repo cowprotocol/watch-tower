@@ -1,3 +1,5 @@
+import { AttemptState, type AaveOrderAttempt } from "../aave/types";
+import { pendingAttempt } from "../aave/fixtures/attempt";
 import { setGlobalAdapter } from "@cowprotocol/cow-sdk";
 import { PollResultCode } from "@cowprotocol/sdk-composable";
 import { EthersV5Adapter } from "@cowprotocol/sdk-ethers-v5-adapter";
@@ -95,7 +97,15 @@ it("accepts only a selected Protector registering directly through the configure
   ).toBe(false);
 });
 
-it("resets the poll schedule only for a new registration transaction", async () => {
+it.each([AttemptState.Accepted, AttemptState.Pending] as const)(
+  "resets the schedule and keeps the %s order after an edit",
+  checkRegistrationUpdate
+);
+
+/** Checks that an edit clears the poll schedule and preserves the pending or accepted repayment. */
+async function checkRegistrationUpdate(
+  state: AttemptState.Accepted | AttemptState.Pending
+) {
   const { registry, register } = fixture();
   // The parameters match, but another contract emitted this registration. It must stay separate.
   const foreign = {
@@ -112,6 +122,12 @@ it("resets the poll schedule only for a new registration transaction", async () 
   const standing = [...orders].find((order) => order.composableCow === emitter);
   if (!standing) throw new Error("Missing Protector registration");
   expect(standing.orders).toEqual(new Map());
+  const pending = pendingAttempt(ethers.utils.id("order"), 400);
+  const attempt: AaveOrderAttempt =
+    state === AttemptState.Pending
+      ? pending
+      : { ...pending, state, payload: undefined };
+  standing.aave = { attempt };
   standing.pollResult = {
     lastExecutionTimestamp: 10,
     blockNumber: 12,
@@ -126,9 +142,10 @@ it("resets the poll schedule only for a new registration transaction", async () 
   await register({ tx: "edited" });
   expect(standing.tx).toBe(ethers.utils.id("edited"));
   expect(standing.pollResult).toBeUndefined();
+  expect(standing.aave).toEqual({ attempt });
   expect(orders.size).toBe(2);
   expect(registry.write).toHaveBeenCalledTimes(2);
-});
+}
 
 it("tracks two Protectors separately and ignores a duplicate order from another handler", async () => {
   const { context, register, registry } = fixture();
