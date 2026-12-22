@@ -13,6 +13,7 @@ import {
 import { ethers } from "ethers";
 
 import { withTimeout } from "../../utils/timeout";
+import { retryAfterEpoch } from "../orderbook/recovery";
 import { needsQuote, type AaveQuoteInputs } from "./market";
 import { BPS, ceilDiv } from "./math";
 import { AavePosition, loanRepayment } from "./position";
@@ -195,12 +196,10 @@ async function priceBuyWithOneResize(
       ? smaller
       : result;
   } catch (error) {
-    // Don't bypass a cooldown to submit the first quote.
+    // A cooldown also applies to the first quote.
     if (
-      error instanceof OrderBookApiError &&
-      (error.response.status === 429 ||
-        (error.response.status === 503 &&
-          error.response.headers.has("retry-after")))
+      retryAfterEpoch(error, Math.floor(now / 1000), request.validTo) !==
+      undefined
     )
       throw error;
     return result;
