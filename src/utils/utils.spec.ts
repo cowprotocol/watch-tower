@@ -2,6 +2,7 @@ import {
   CUSTOM_ERROR_ABI_MAP,
   CustomErrorSelectors,
   abiToSelector,
+  decodeConditionalOrderCreatedLog,
   handleOnChainCustomError,
   initLogging,
   parseCustomError,
@@ -10,10 +11,56 @@ import {
   COMPOSABLE_COW_CONTRACT_ADDRESS,
   SupportedChainId,
 } from "@cowprotocol/cow-sdk";
+import { ethers } from "ethers";
+import { ComposableCoW__factory } from "../types";
 
 const chainIds = Object.keys(SupportedChainId)
   .map((chainId) => Number(chainId))
   .filter((chainId) => !isNaN(chainId));
+
+describe("decodeConditionalOrderCreatedLog", () => {
+  const OWNER = "0xAb5801a7D398351b8bE11C439e05C5B3259aeC9B";
+  const HANDLER = "0x6cF1e9cA41f7611dEf408122793c358a3d11E5a5";
+  const SALT = ethers.utils.hexZeroPad("0x01", 32);
+
+  const iface = ComposableCoW__factory.createInterface();
+  const logMeta = {
+    address: "0xfdaFc9d1902f4e0b84f65F49f244b32b31013b74",
+    blockNumber: 7,
+    blockHash: ethers.constants.HashZero,
+    transactionHash: ethers.constants.HashZero,
+    transactionIndex: 0,
+    logIndex: 0,
+    removed: false,
+  };
+
+  it("keeps the log and adds its decoded values", () => {
+    const rpcLog = {
+      ...logMeta,
+      ...iface.encodeEventLog(iface.getEvent("ConditionalOrderCreated"), [
+        OWNER,
+        [HANDLER, SALT, "0xc0de"],
+      ]),
+    };
+
+    const { owner, params, ...log } = decodeConditionalOrderCreatedLog(rpcLog);
+
+    expect(log).toEqual(rpcLog);
+    expect(owner).toBe(OWNER);
+    expect(params.handler).toBe(HANDLER);
+    expect(params.salt).toBe(SALT);
+    expect(params.staticInput).toBe("0xc0de");
+  });
+
+  it("throws if the log is from another event", () => {
+    const rpcLog = {
+      ...logMeta,
+      ...iface.encodeEventLog(iface.getEvent("SwapGuardSet"), [OWNER, HANDLER]),
+    };
+
+    expect(() => decodeConditionalOrderCreatedLog(rpcLog)).toThrow();
+  });
+});
 
 describe("parse custom errors (reversions)", () => {
   it("should pass the SingleOrderNotAuthed selector correctly", () => {

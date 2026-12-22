@@ -8,7 +8,6 @@ import { ChainContext } from "../../services/chain";
 import {
   ComposableCoW,
   ComposableCoW__factory,
-  ConditionalOrderCreatedEvent,
   IConditionalOrder,
   MerkleRootSetEvent,
   Owner,
@@ -16,6 +15,7 @@ import {
   Registry,
 } from "../../types";
 import {
+  ConditionalOrderCreatedLog,
   getAreConditionalOrderParamsEqual,
   getLogger,
   handleExecutionError,
@@ -36,7 +36,7 @@ const composableCow = ComposableCoW__factory.createInterface();
  */
 export async function processNewOrderEvent(
   context: ChainContext,
-  event: ConditionalOrderCreatedEvent
+  event: ConditionalOrderCreatedLog
 ) {
   const { chainId, registry } = context;
 
@@ -96,7 +96,7 @@ export async function processNewOrderEvent(
 }
 
 async function decodeAndAddOrder(
-  event: ConditionalOrderCreatedEvent | MerkleRootSetEvent,
+  event: ConditionalOrderCreatedLog | MerkleRootSetEvent,
   context: ChainContext
 ): Promise<{ error: boolean; added: boolean }> {
   const { chainId, registry } = context;
@@ -114,7 +114,7 @@ async function decodeAndAddOrder(
     if (
       event.topics[0] === composableCow.getEventTopic("ConditionalOrderCreated")
     ) {
-      const eventLog = event as ConditionalOrderCreatedEvent;
+      const eventLog = event as ConditionalOrderCreatedLog;
       // Decode the log
       const [owner, params] = composableCow.decodeEventLog(
         "ConditionalOrderCreated",
