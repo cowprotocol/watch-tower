@@ -34,7 +34,7 @@ describe("decodeConditionalOrderCreatedLog", () => {
     removed: false,
   };
 
-  it("keeps the log and adds its decoded args", () => {
+  it("keeps the log and adds its decoded values", () => {
     const rpcLog = {
       ...logMeta,
       ...iface.encodeEventLog(iface.getEvent("ConditionalOrderCreated"), [
@@ -43,13 +43,13 @@ describe("decodeConditionalOrderCreatedLog", () => {
       ]),
     };
 
-    const { args, ...log } = decodeConditionalOrderCreatedLog(rpcLog);
+    const { owner, params, ...log } = decodeConditionalOrderCreatedLog(rpcLog);
 
     expect(log).toEqual(rpcLog);
-    expect(args.owner).toBe(OWNER);
-    expect(args.params.handler).toBe(HANDLER);
-    expect(args.params.salt).toBe(SALT);
-    expect(args.params.staticInput).toBe("0xc0de");
+    expect(owner).toBe(OWNER);
+    expect(params.handler).toBe(HANDLER);
+    expect(params.salt).toBe(SALT);
+    expect(params.staticInput).toBe("0xc0de");
   });
 
   it("throws if the log is from another event", () => {

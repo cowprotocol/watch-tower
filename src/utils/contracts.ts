@@ -9,7 +9,7 @@ import { metrics } from ".";
 import {
   ComposableCoW,
   ComposableCoW__factory,
-  ConditionalOrderCreatedEvent,
+  ConditionalOrderCreatedEventObject,
 } from "../types";
 import { getLogger } from "./logging";
 
@@ -126,27 +126,9 @@ export function composableCowContract(
 
 const composableCowInterface = ComposableCoW__factory.createInterface();
 
-/**
- * A `ConditionalOrderCreated` RPC log together with its decoded arguments.
- *
- * Unlike typechain's `ConditionalOrderCreatedEvent`, this doesn't claim to have
- * the ethers `Event` helpers (`getBlock`, `removeListener`...), which logs
- * returned by `provider.getLogs` don't have.
- */
+/** A `ConditionalOrderCreated` RPC log together with its decoded values */
 export type ConditionalOrderCreatedLog = providers.Log &
-  Pick<ConditionalOrderCreatedEvent, "args">;
-
-/**
- * Get the topics to filter `ConditionalOrderCreated` logs by.
- * @param owners only match orders of these owners (any address casing). Matches every owner if not set.
- */
-export function getConditionalOrderCreatedTopics(
-  owners?: string[]
-): (string | string[])[] {
-  return composableCowInterface.encodeFilterTopics("ConditionalOrderCreated", [
-    owners ?? null,
-  ]);
-}
+  ConditionalOrderCreatedEventObject;
 
 /**
  * Decode a raw RPC log as a `ConditionalOrderCreated` event.
@@ -155,13 +137,13 @@ export function getConditionalOrderCreatedTopics(
 export function decodeConditionalOrderCreatedLog(
   log: providers.Log
 ): ConditionalOrderCreatedLog {
-  const args = composableCowInterface.decodeEventLog(
+  const { owner, params } = composableCowInterface.decodeEventLog(
     "ConditionalOrderCreated",
     log.data,
     log.topics
-  ) as ConditionalOrderCreatedEvent["args"];
+  );
 
-  return { ...log, args };
+  return { ...log, owner, params };
 }
 
 /**

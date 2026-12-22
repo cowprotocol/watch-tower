@@ -22,7 +22,6 @@ import {
   composableCowContract,
   ConditionalOrderCreatedLog,
   decodeConditionalOrderCreatedLog,
-  getConditionalOrderCreatedTopics,
   getLogger,
   isRunningInKubernetesPod,
   LoggerWithMethods,
@@ -711,21 +710,29 @@ export async function pollContractForEvents(
   context: Pick<ChainContext, "provider" | "addresses">,
   log: Pick<LoggerWithMethods, "error">
 ): Promise<ConditionalOrderCreatedLog[]> {
-  const { provider, addresses } = context;
+  const { provider } = context;
+  // Decoded owners are checksummed, but the configured ones are kept as typed
+  const addresses = context.addresses?.map((address) => address.toLowerCase());
+  const eventName = "ConditionalOrderCreated(address,(address,bytes32,bytes))";
+  const topic = ethers.utils.id(eventName);
 
   const logs = await provider.getLogs({
     fromBlock,
     toBlock,
-    topics: getConditionalOrderCreatedTopics(addresses),
+    topics: [topic],
   });
 
-  return logs.reduce<ConditionalOrderCreatedLog[]>((acc, rpcLog) => {
+  return logs.reduce<ConditionalOrderCreatedLog[]>((acc, event) => {
     try {
-      acc.push(decodeConditionalOrderCreatedLog(rpcLog));
+      const decoded = decodeConditionalOrderCreatedLog(event);
+
+      if (!addresses || addresses.includes(decoded.owner.toLowerCase())) {
+        acc.push(decoded);
+      }
     } catch (error) {
       log.error(
         "Failed to decode ConditionalOrderCreated RPC log",
-        { fromBlock, toBlock, rpcLog },
+        { fromBlock, toBlock, rpcLog: event },
         error
       );
     }

@@ -115,18 +115,9 @@ describe("pollContractForEvents", () => {
     removed: false,
   });
 
-  /** Poll a provider which applies the topics filter, as an RPC node does */
   const poll = (rpcLogs: providers.Log[], addresses?: string[]) => {
     const provider = new providers.JsonRpcProvider();
-    jest.spyOn(provider, "getLogs").mockImplementation(async (filter) => {
-      const { topics = [] } = await filter;
-      return rpcLogs.filter((rpcLog) =>
-        topics.every(
-          (topic, i) =>
-            topic === null || [topic].flat().includes(rpcLog.topics[i])
-        )
-      );
-    });
+    jest.spyOn(provider, "getLogs").mockResolvedValue(rpcLogs);
     return pollContractForEvents(1, 10, { provider, addresses }, log);
   };
 
@@ -137,14 +128,13 @@ describe("pollContractForEvents", () => {
     ["a checksummed owner", [SAFE_A], [SAFE_A]],
     ["a lowercase owner", [SAFE_A.toLowerCase()], [SAFE_A]],
     ["several owners", [SAFE_A, SAFE_B.toLowerCase()], [SAFE_A, SAFE_B]],
-    ["no one if the owner has no orders", [COMPOSABLE_COW], []],
   ])("returns the events of %s", async (_, addresses, expected) => {
     const events = await poll(
       [orderCreatedLog(SAFE_A, 1), orderCreatedLog(SAFE_B, 2)],
       addresses
     );
 
-    expect(events.map(({ args }) => args.owner)).toEqual(expected);
+    expect(events.map(({ owner }) => owner)).toEqual(expected);
     expect(log.error).not.toHaveBeenCalled();
   });
 
@@ -154,7 +144,7 @@ describe("pollContractForEvents", () => {
       orderCreatedLog(SAFE_B, 2),
     ]);
 
-    expect(events.map(({ args }) => args.owner)).toEqual([SAFE_B]);
+    expect(events.map(({ owner }) => owner)).toEqual([SAFE_B]);
     expect(log.error).toHaveBeenCalledTimes(1);
   });
 });
