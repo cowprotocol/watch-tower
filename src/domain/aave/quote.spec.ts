@@ -43,6 +43,7 @@ function snapshot({ config, position, ...rest }: InputOverrides = {}) {
   });
   return {
     ...inputs,
+    v3Totals: { otherAdjustedCollateral: 0n, otherDebt: 0n },
     limits: {
       version: AaveVersion.V3,
       borrower: protector,
