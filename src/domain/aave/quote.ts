@@ -14,7 +14,7 @@ import { ethers } from "ethers";
 
 import { withTimeout } from "../../utils/timeout";
 import { needsQuote, type AaveQuoteInputs } from "./market";
-import { BPS } from "./math";
+import { BPS, ceilDiv } from "./math";
 import { AavePosition, loanRepayment } from "./position";
 import {
   AaveInputError,
@@ -27,6 +27,7 @@ import { AAVE_REQUEST_TIMEOUT_MS, SINGLE_ORDERBOOK_ATTEMPT } from "./request";
 
 const SELL_FALLBACK_BUDGET_DIVISOR = 3;
 const MIN_REQUOTE_SAVINGS_BPS = 500n;
+const REFRESH_FEE_MARGIN_BPS = 100n;
 // The Orderbook uses this estimate to price ERC-1271 verification during settlement.
 const AAVE_SIGNATURE_GAS = 150_000;
 
@@ -159,10 +160,15 @@ async function priceBuyWithOneResize(
   if (probe) {
     // Only use the larger BUY to measure the rate. Its order must never be submitted.
     const { swap } = await fetchProtectionQuote(request, probe, deadline);
-    const resized = sizing.findRepaymentForQuote(swap);
-    if (!resized || resized.principal >= probe)
-      return quoteFailure(QuoteError.PAIR_UNREACHABLE);
-    return (await price(resized.principal)).result;
+    // Pad only the estimated fee. The second BUY must still pass the original price check.
+    const margin = ceilDiv(swap.fee * REFRESH_FEE_MARGIN_BPS, BPS);
+    const fees = margin ? [swap.fee + margin, swap.fee] : [swap.fee];
+    for (const fee of fees) {
+      const resized = sizing.findRepaymentForQuote({ ...swap, fee });
+      if (resized && resized.principal < probe)
+        return (await price(resized.principal)).result;
+    }
+    return quoteFailure(QuoteError.PAIR_UNREACHABLE);
   }
 
   const start = Date.now();

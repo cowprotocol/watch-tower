@@ -526,6 +526,39 @@ it.each([
   }
 );
 
+it.each([2001n, 2020n])(
+  "allows the WBTC fee to rise from 2000 to %s sats",
+  async (fee) => {
+    const api = wbtcBook(fee);
+    api.getQuote.mockImplementationOnce(wbtcBook(2000n).getQuote);
+    await checkedQuote(api, wbtcRefresh(100));
+    expect(api.getQuote).toHaveBeenCalledTimes(2);
+  }
+);
+
+it("rejects a refresh that exceeds the price limit after the fee changes", async () => {
+  const api = wbtcBook();
+  api.getQuote
+    .mockImplementationOnce(wbtcBook(2000n).getQuote)
+    .mockImplementationOnce(wbtcBook(2021n).getQuote)
+    .mockRejectedValueOnce(new TimeoutError("SELL fallback", 1000));
+  expect(await quote(api, wbtcRefresh(100))).toMatchObject({
+    ok: false,
+    reason: expect.stringContaining("below the Aave oracle price"),
+  });
+});
+
+it("keeps a viable refresh when there is no room for an extra satoshi", async () => {
+  const inputs = wbtcRefresh(100);
+  inputs.limits.collateralLiquidity = 249_750n;
+  const api = wbtcBook();
+  const result = await checkedQuote(api, inputs);
+  expect(result.estimatedCollateralDebit).toBeLessThanOrEqual(
+    inputs.limits.collateralLiquidity + 1n
+  );
+  expect(api.getQuote).toHaveBeenCalledTimes(2);
+});
+
 it("does not use a valid WBTC rate probe if the smaller BUY fails", async () => {
   const inputs = wbtcRefresh(100);
   inputs.limits.collateralLiquidity = 1_000_000n;
