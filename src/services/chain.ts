@@ -1,4 +1,3 @@
-import type { OrderHandler } from "../domain/handlers";
 import {
   ApiBaseUrls,
   setGlobalAdapter,
@@ -8,8 +7,18 @@ import { OrderBookApi } from "@cowprotocol/sdk-order-book";
 import { EthersV5Adapter } from "@cowprotocol/sdk-ethers-v5-adapter";
 import { ethers, providers } from "ethers";
 import { DBService } from ".";
+import { createBlockReader } from "./blockReader";
+import type { AaveDeployment } from "../domain/aave/market";
+import type { OrderHandler } from "../domain/handlers";
+import { AaveRegistration } from "../domain/aave/registration";
+import { pollAaveProtection } from "../domain/aave/poller";
+import { readAaveConfig } from "../domain/aave/config";
 import { processNewOrderEvent } from "../domain/events";
-import { checkForAndPlaceOrder } from "../domain/polling";
+import {
+  checkForAndPlaceOrder,
+  handlerPollDeadline,
+  OrderPollError,
+} from "../domain/polling";
 import { policy } from "../domain/polling/filtering";
 import {
   ComposableCoW,
@@ -110,12 +119,16 @@ export class ChainContext {
   readonly watchdogTimeout: number;
   readonly addresses?: string[];
   readonly orderHandler?: OrderHandler;
+  /** Each Protector's Aave version and the expected hash of its deployed bytecode, keyed by its lowercase address. */
+  readonly aaveDeployments?: Record<string, AaveDeployment>;
   readonly processEveryNumBlocks: number;
 
   private sync: ChainSync;
   static chains: Chains = {};
 
   provider: providers.Provider;
+  /** Runs the supplied read at one block. Aave position reads can share an HTTP request. */
+  readonly readAtBlock: ReturnType<typeof createBlockReader>;
   chainId: SupportedChainId;
   registry: Registry;
   orderBookApi: OrderBookApi;
@@ -146,8 +159,22 @@ export class ChainContext {
     this.processEveryNumBlocks = options.processEveryNumBlocks ?? 1;
     this.watchdogTimeout = watchdogTimeout ?? WATCHDOG_TIMEOUT_DEFAULT_SECS;
     this.addresses = owners;
+    const aave = readAaveConfig(options);
+    if (aave) {
+      this.orderHandler = {
+        address: aave.handler,
+        registration: AaveRegistration,
+        poll: (input) => pollAaveProtection(input),
+        concurrency: aave.concurrency,
+        previewHints: new WeakMap(),
+      };
+    }
+    this.aaveDeployments = aave?.deployments;
 
     this.provider = provider;
+    // Only chains with an Aave handler opt in to batching.
+    const batchRpc = aave && options.rpc;
+    this.readAtBlock = createBlockReader(provider, chainId, batchRpc);
     this.chainId = chainId;
     this.registry = registry;
 
@@ -223,6 +250,7 @@ export class ChainContext {
             ),
         }
       );
+    let lastPolledBlock: number | undefined;
     let { lastProcessedBlock } = this.registry;
     const { pageSize } = this;
 
@@ -323,7 +351,7 @@ export class ChainContext {
         // The keys are strings. Sorting them as numbers puts block 99 before block 100.
         const blockNumbers = Object.keys(eventsByBlock).map(Number);
         for (const blockNumber of blockNumbers.sort((a, b) => a - b)) {
-          await processBlockAndPersist({
+          const polled = await processBlockAndPersist({
             context: this,
             blockNumber,
             events: eventsByBlock[blockNumber],
@@ -331,6 +359,8 @@ export class ChainContext {
             log,
             provider,
           });
+          // Replay polls at the current tip. A later registration can make another poll necessary.
+          lastPolledBlock = polled ? currentBlock.number : undefined;
         }
 
         // Save the last block we scanned, even if the page contained no registrations.
@@ -377,12 +407,22 @@ export class ChainContext {
     );
     log.debug(`Last processed block: ${JSON.stringify(lastProcessedBlock)}`);
 
-    // If one-shot, return
+    // On chains with Aave enabled, poll once before exiting even if no new orders were registered. A borrower's health factor may have fallen.
     if (oneShot) {
+      if (this.orderHandler?.poll && lastPolledBlock !== currentBlock.number) {
+        try {
+          await checkForAndPlaceOrder(this, currentBlock);
+        } catch (error) {
+          if (!(error instanceof OrderPollError)) throw error;
+          log.error(
+            `Order polling failed at block ${currentBlock.number}`,
+            error
+          );
+        }
+      }
       return;
     }
 
-    // Otherwise, run the block watcher
     return await this.subscribeToNewBlocks(currentBlock);
   }
 
@@ -413,6 +453,10 @@ export class ChainContext {
           });
           log.debug("New block received");
 
+          const deadline = handlerPollDeadline(
+            watchdogTimeout,
+            lastBlockReceived.timestamp
+          );
           const block = await provider.getBlock(blockNumber);
           const reorg = await isReorg(provider, lastBlockReceived, block);
           if (!reorg && block.number < lastBlockReceived.number) {
@@ -452,6 +496,7 @@ export class ChainContext {
             context: this,
             block,
             blockNumber,
+            deadline,
             events,
             log,
             provider,
@@ -566,8 +611,8 @@ async function processBlockEvent(
   context: ChainContext,
   block: providers.Block,
   events: providers.Log[],
-  blockNumberOverride?: number,
-  blockTimestampOverride?: number
+  pollBlock: providers.Block = block,
+  deadline?: number
 ) {
   const { provider, chainId, processEveryNumBlocks } = context;
   const timer = metrics.processBlockDurationSeconds
@@ -608,12 +653,7 @@ async function processBlockEvent(
   const shouldProcessBlock = block.number % processEveryNumBlocks === 0;
 
   if (shouldProcessBlock) {
-    const result = await checkForAndPlaceOrder(
-      context,
-      block,
-      blockNumberOverride,
-      blockTimestampOverride
-    )
+    const result = await checkForAndPlaceOrder(context, pollBlock, deadline)
       .then(() => true)
       .catch(() => {
         hasErrors = true;
@@ -632,6 +672,7 @@ async function processBlockEvent(
   if (hasErrors) {
     throw new Error("Errors found in processing block");
   }
+  return shouldProcessBlock;
 }
 
 /** Saves the last processed block so a restart begins at the following block. */
@@ -661,6 +702,7 @@ async function processBlockAndPersist(params: {
   blockNumber: number;
   events: providers.Log[];
   currentBlock?: providers.Block;
+  deadline?: number;
   log: LoggerWithMethods;
   provider: ethers.providers.Provider;
 }) {
@@ -670,17 +712,18 @@ async function processBlockAndPersist(params: {
   const _block = block || (await provider.getBlock(blockNumber));
 
   try {
-    await processBlockEvent(
+    return await processBlockEvent(
       context,
       _block,
       events,
-      currentBlock?.number,
-      currentBlock?.timestamp
+      currentBlock,
+      params.deadline
     );
   } catch (err) {
     log.error(`Error processing block ${_block.number}`, err);
+    return false;
   } finally {
-    return persistLastProcessedBlock({ context, block: _block, log });
+    await persistLastProcessedBlock({ context, block: _block, log });
   }
 }
 

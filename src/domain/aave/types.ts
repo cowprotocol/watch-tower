@@ -60,6 +60,8 @@ export type AaveOrderAttempt =
 
 /** The repayment details Watchtower saves for one Protector's conditional order. */
 export type AaveRuleState = {
+  /** The market address from the last position read for the current registration. */
+  currentMarket?: string;
   attempt?: AaveOrderAttempt;
   /** ID of the last accepted order that expired unfilled while the borrower still needed protection. */
   previousMiss?: string;
