@@ -155,7 +155,7 @@ describe("checkForAndPlaceOrder chunked writes", () => {
     "bb".repeat(20) +
     (NOW_EPOCH - 600).toString(16).padStart(8, "0");
 
-  // More than CHUNK_SIZE (50) so the chunked write at updatedCount === 51 fires
+  // More than one checkpoint of completed orders.
   const ORDER_COUNT = 60;
 
   const buildRegistry = (persisted: string[]) => {
@@ -208,10 +208,46 @@ describe("checkForAndPlaceOrder chunked writes", () => {
       timestamp: NOW_EPOCH,
     } as never).catch(() => undefined);
 
-    // This assertion is load-bearing: it proves the chunked write at
-    // updatedCount === 51 actually fired, so the check below is meaningful.
+    // Check the intermediate checkpoint as well as the final write.
     expect(persisted.length).toBeGreaterThan(1);
     expect(persisted[0]).not.toContain(expiredUid(0));
+  });
+
+  it("checkpoints stopped orders while another owner is still polling", async () => {
+    const persisted: string[] = [];
+    const registry = buildRegistry(persisted);
+    const rules = Array.from(registry.ownerOrders.get("0xowner") ?? []);
+    registry.ownerOrders.clear();
+    for (const rule of rules)
+      registry.ownerOrders.set(rule.id, new Set([rule]));
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const poll = async ({ rule }: { rule: ConditionalOrder }) => {
+      if (rule === rules[0]) await pending;
+      return { result: PollResultCode.DONT_TRY_AGAIN };
+    };
+    const context = {
+      chainId: 8453,
+      registry,
+      orderHandler: {
+        address: rules[0].params.handler,
+        concurrency: rules.length,
+        poll,
+      },
+    };
+    const finished = checkForAndPlaceOrder(
+      context as never,
+      { number: 1, timestamp: NOW_EPOCH } as never
+    );
+    await new Promise(setImmediate);
+    const first = persisted[0];
+    release();
+    await finished;
+    expect(first).toBeDefined();
+    expect(first).toContain('"id":"0x0"');
+    expect(first).not.toContain('"id":"0x1"');
   });
 
   it("stamps orders that predate createdAtEpoch so their age is knowable", async () => {
