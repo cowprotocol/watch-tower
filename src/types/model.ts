@@ -284,9 +284,21 @@ export class Registry {
       else batch.put(storageKey, value);
     };
     // The signed requests go under a separate database key so public registry reads can skip them.
-    const orders = JSON.stringify(this.ownerOrders, (key, value) =>
-      replacer(key, value, payloads)
-    );
+    // Prepare the collections once so JSON.stringify can skip a callback on every field.
+    const orders = JSON.stringify({
+      dataType: "Map",
+      value: Array.from(this.ownerOrders.entries(), ([owner, rules]) => [
+        owner,
+        {
+          dataType: "Set",
+          value: Array.from(rules, (rule) => ({
+            ...rule,
+            orders: replacer("orders", rule.orders),
+            aave: orderState.encode("aave", rule.aave, payloads),
+          })),
+        },
+      ]),
+    });
     save(CONDITIONAL_ORDER_REGISTRY_VERSION_KEY, this.version.toString());
     save(CONDITIONAL_ORDER_REGISTRY_STORAGE_KEY, orders);
     save(
