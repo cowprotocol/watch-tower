@@ -1,4 +1,12 @@
-/** Thrown when an operation wrapped in `withTimeout` does not settle in time */
+/** Returns the milliseconds until the deadline, capped at capMs. Returns zero once the deadline passes. */
+export function remainingRequestTime(
+  deadlineMs: number,
+  capMs: number
+): number {
+  return Math.max(0, Math.min(capMs, deadlineMs - Date.now()));
+}
+
+/** An error that names the operation and how long the caller waited for it. */
 export class TimeoutError extends Error {
   constructor(operation: string, timeoutMs: number) {
     super(`${operation} timed out after ${timeoutMs}ms`);
@@ -6,9 +14,7 @@ export class TimeoutError extends Error {
   }
 }
 
-/**
- * Bound how long an operation may take.
- */
+/** Passes through the promise's result or error. Rejects with `TimeoutError` after `timeoutMs` without cancelling the operation. */
 export function withTimeout<T>(
   promise: Promise<T>,
   timeoutMs: number,
@@ -23,7 +29,6 @@ export function withTimeout<T>(
     );
   });
 
-  // `finally` clears the timer on both paths, so a fast operation doesn't
-  // leave a pending timer holding the event loop open.
+  // A pending timer would keep Node running after the operation finished.
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
