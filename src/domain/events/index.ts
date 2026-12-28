@@ -50,7 +50,7 @@ export async function processNewOrderEvent(
       blockNumber: event.blockNumber,
     });
 
-    const { error, result } = await decodeAndAddOrder(event, context);
+    const result = await decodeAndAddOrder(event, context);
 
     if (result === RegistrationResult.Skipped) {
       log.info(
@@ -66,7 +66,6 @@ export async function processNewOrderEvent(
     }
 
     await registry.write();
-    if (error) throw Error("Error adding conditional order. Event: " + event);
   };
 
   await metrics.measureTime({
@@ -83,11 +82,11 @@ export async function processNewOrderEvent(
   });
 }
 
-/** Applies a registration or Merkle root update to the registry. Returns the last registration result and whether an error occurred. */
+/** Applies a registration or Merkle root update to the registry. */
 async function decodeAndAddOrder(
   event: providers.Log,
   context: ChainContext
-): Promise<{ error: boolean; result: RegistrationResult }> {
+): Promise<RegistrationResult> {
   const { chainId, registry } = context;
   const log = getLogger({
     name: "decodeAndAddOrder",
@@ -108,13 +107,11 @@ async function decodeAndAddOrder(
         event.topics
       ) as [string, IConditionalOrder.ConditionalOrderParamsStruct];
 
-      result = addOrder(
-        event.transactionHash,
+      result = await addOrder(
+        event,
         owner,
         toConditionalOrderParams(params),
         null,
-        event.address,
-        event.blockNumber,
         context
       );
       if (result === RegistrationResult.Added) {
@@ -147,13 +144,11 @@ async function decodeAndAddOrder(
             order as BytesLike
           );
 
-          result = addOrder(
-            event.transactionHash,
+          result = await addOrder(
+            event,
             owner,
             toConditionalOrderParams(decodedOrder[1]),
             { merkleRoot: root, path: decodedOrder[0] },
-            event.address,
-            event.blockNumber,
             context
           );
           if (result === RegistrationResult.Added) {
@@ -167,22 +162,27 @@ async function decodeAndAddOrder(
       `Error handling ConditionalOrderCreated/MerkleRootSet event for tx: ${tx}` +
         err
     );
-    return { error: true, result };
+    throw err;
   }
 
-  return { error: false, result };
+  return result;
 }
 
 /** Adds a conditional order. A repeat registration only updates the order when its handler accepts an edit. */
-function addOrder(
-  tx: string,
+async function addOrder(
+  event: providers.Log,
   owner: Owner,
   params: ConditionalOrderParams,
   proof: Proof | null,
-  composableCow: string,
-  blockNumber: number,
   context: ChainContext
-): RegistrationResult {
+): Promise<RegistrationResult> {
+  const {
+    transactionHash: tx,
+    address: composableCow,
+    blockNumber,
+    blockHash,
+    logIndex,
+  } = event;
   const { chainId, registry, filterPolicy } = context;
   const log = getLogger({ name: "addOrder", chainId, blockNumber });
   const { handler, salt, staticInput } = params;
@@ -190,21 +190,6 @@ function addOrder(
 
   const conditionalOrderParams = toConditionalOrderParams(params);
   const conditionalOrderId = ConditionalOrder.leafToId(params);
-
-  // DROP rejects the registration. SKIP lets Watchtower save the order without polling it.
-  if (filterPolicy) {
-    const filterResult = filterPolicy.preFilter({
-      conditionalOrderId,
-      transaction: tx,
-      owner,
-      conditionalOrderParams,
-    });
-
-    if (filterResult === policy.FilterAction.DROP) {
-      log.info("Not adding the conditional order. Reason: AcceptPolicy: DROP");
-      return RegistrationResult.Skipped;
-    }
-  }
 
   const registration = handlerFor(context, handler)?.registration;
   if (
@@ -215,13 +200,7 @@ function addOrder(
   }
 
   let conditionalOrders = ownerOrders.get(owner);
-  if (!conditionalOrders) {
-    conditionalOrders = new Set();
-    ownerOrders.set(owner, conditionalOrders);
-    metrics.activeOwnersTotal.labels(network).inc();
-  }
-
-  for (const stored of conditionalOrders) {
+  for (const stored of conditionalOrders ?? []) {
     if (!getAreConditionalOrderParamsEqual(stored.params, params)) continue;
     if (!registration) return RegistrationResult.Skipped;
 
@@ -230,10 +209,42 @@ function addOrder(
     // Replaying the same transaction must leave the next poll time alone.
     if (stored.tx === tx) return RegistrationResult.Skipped;
 
+    const last = stored.registrationLog;
+    if (last) {
+      if (last.blockHash === blockHash && logIndex <= last.logIndex)
+        return RegistrationResult.Skipped;
+      // A newer registration supersedes this one only while its block is canonical.
+      if (last.blockNumber > blockNumber) {
+        const block = await context.provider.getBlock(last.blockNumber);
+        if (!block)
+          throw Error(`Missing registration block ${last.blockNumber}`);
+        if (block.hash === last.blockHash) return RegistrationResult.Skipped;
+      }
+    }
+    // Even a filtered edit supersedes the old settings. Polling applies the policy to the new tx.
     registration.refresh(stored, tx);
+    stored.registrationLog = { blockNumber, blockHash, logIndex };
     return RegistrationResult.Refreshed;
   }
 
+  const action = filterPolicy?.preFilter({
+    conditionalOrderId,
+    transaction: tx,
+    owner,
+    conditionalOrderParams,
+    ownerSelected: Boolean(
+      registration &&
+        context.addresses &&
+        policy.selectedOwners(context.addresses)(owner)
+    ),
+  });
+  if (action === policy.FilterAction.DROP) return RegistrationResult.Skipped;
+
+  if (!conditionalOrders) {
+    conditionalOrders = new Set();
+    ownerOrders.set(owner, conditionalOrders);
+    metrics.activeOwnersTotal.labels(network).inc();
+  }
   log.info(`Adding conditional order for ${owner}`, {
     conditionalOrderId,
     tx,
@@ -244,6 +255,9 @@ function addOrder(
   const registeredOrder: StoredOrder = {
     id: conditionalOrderId,
     tx,
+    ...(registration && {
+      registrationLog: { blockNumber, blockHash, logIndex },
+    }),
     params,
     proof,
     // One conditional order can produce several orders over time. Track submitted IDs to avoid duplicates.

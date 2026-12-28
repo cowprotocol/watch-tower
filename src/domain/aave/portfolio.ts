@@ -24,7 +24,12 @@ type ReservePair = {
 };
 
 /** One reserve's adjusted collateral and debt, both in the oracle's currency. */
-type ReserveValue = { adjustedCollateral: bigint; debt: bigint };
+type ReserveValue = {
+  adjustedCollateral: bigint;
+  debt: bigint;
+  zeroRiskValue?: bigint;
+  inactiveDebt?: boolean;
+};
 
 /** Checks the reserve IDs and tokens, then returns the withdrawal limit and how many debt tokens one share represents. */
 async function pairLimits(
@@ -63,6 +68,7 @@ async function pairLimits(
   ]);
 
   return {
+    zeroRisk: collateral.collateralRisk === 0,
     collateralLiquidity: liquidity.toBigInt(),
     debtRoundingBuffer: rounding.toBigInt(),
   };
@@ -86,7 +92,7 @@ async function reserveValue(
   // If we sell ETH collateral, we still count any ETH debt. If we repay ETH debt, we still count any ETH collateral.
   const includeSupply = enabled && !pair.collateralId.eq(id);
   const includeDebt = borrowed && !pair.debtId.eq(id);
-  const value = { adjustedCollateral: 0n, debt: 0n };
+  const value: ReserveValue = { adjustedCollateral: 0n, debt: 0n };
   if (!includeSupply && !includeDebt) return value;
 
   const [reserve, oraclePrice] = await Promise.all([
@@ -105,10 +111,17 @@ async function reserveValue(
       spoke.getDynamicReserveConfig(id, reserve.dynamicConfigKey, at),
     ]);
     const suppliedValue = (supplied.toBigInt() * price) / unit;
+    if (collateralFactor > 0 && reserve.collateralRisk === 0)
+      value.zeroRiskValue = suppliedValue;
     value.adjustedCollateral = (suppliedValue * BigInt(collateralFactor)) / BPS;
   }
   if (includeDebt) {
-    const owing = await spoke.getUserTotalDebt(id, borrower, at);
+    const hub = AaveV4Hub__factory.connect(reserve.hub, spoke.provider);
+    const [owing, config] = await Promise.all([
+      spoke.getUserTotalDebt(id, borrower, at),
+      hub.getSpokeConfig(reserve.assetId, spoke.address, at),
+    ]);
+    value.inactiveDebt = !config.active && !owing.isZero();
     value.debt = ceilDiv(owing.toBigInt() * price, unit);
   }
   return value;
@@ -133,10 +146,18 @@ export async function portfolioLimits(
   ]);
 
   const pair = { collateralId, debtId };
-  const limits = await pairLimits(spoke, config, pair, count, blockTag);
+  const { zeroRisk, ...limits } = await pairLimits(
+    spoke,
+    config,
+    pair,
+    count,
+    blockTag
+  );
   const oracle = AaveV4Oracle__factory.connect(oracleAddress, provider);
   let otherAdjustedCollateral = 0n;
   let otherDebt = 0n;
+  let zeroRiskValue = 0n;
+  let inactiveDebt = false;
 
   const length = count.toNumber();
   // Check the deadline before each batch of eight reserves. A partial total could miss debt.
@@ -152,8 +173,16 @@ export async function portfolioLimits(
     for (const value of values) {
       otherAdjustedCollateral += value.adjustedCollateral;
       otherDebt += value.debt;
+      zeroRiskValue += value.zeroRiskValue ?? 0n;
+      if (value.inactiveDebt) inactiveDebt = true;
     }
   }
+
+  if (
+    inactiveDebt &&
+    !(await spoke.getUserLastRiskPremium(borrower, at)).isZero()
+  )
+    throw new AaveInputError(AaveInputIssue.InactiveDebtSpoke);
 
   return {
     ...limits,
@@ -162,6 +191,9 @@ export async function portfolioLimits(
       debtReserveId: debtId.toString(),
       otherAdjustedCollateral,
       otherDebt,
+      zeroRiskCover: inactiveDebt
+        ? { other: zeroRiskValue, selected: zeroRisk }
+        : undefined,
     },
   };
 }
