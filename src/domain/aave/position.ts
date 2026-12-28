@@ -15,8 +15,22 @@ const QUOTE_TO_FILL_HF_MARGIN = 10n ** 15n;
 /** The balance in base units, the number of base units per whole token (`unit`) and the oracle price per whole token. */
 type Asset = { balance: bigint; unit: bigint; price: bigint };
 
+/** Returns the principal plus the flash loan fee rounded up to a whole base unit. */
+export function loanRepayment(principal: bigint, feeBps: bigint) {
+  // At 5 basis points the fee on 10,001 units rounds up to 6.
+  return principal + ceilDiv(principal * feeBps, BPS);
+}
+
 /** The debt to repay (`principal`), debt tokens to buy including the loan fee, and collateral to sell including the trading fee. */
 type BuyTerms = { principal: bigint; buyAmount: bigint; sellAmount: bigint };
+/** `bought` counts debt token base units. `sold` and `fee` count collateral token base units, and `sold` excludes the fee. */
+type QuotedSwap = { bought: bigint; sold: bigint; fee: bigint };
+
+/** Estimates the collateral needed for the requested BUY at the quoted rate, including the fixed trading fee. */
+function sellCostForBuy(buy: bigint, swap: QuotedSwap) {
+  return ceilDiv(buy * swap.sold, swap.bought) + swap.fee;
+}
+
 /** A borrower's balances, prices and limits at one block. Watchtower uses them to size and check repayments. */
 export class AavePosition {
   private readonly collateral: Asset;
@@ -29,6 +43,7 @@ export class AavePosition {
   private readonly otherAdjustedCollateral: bigint;
   private readonly debtRoundingBuffer: bigint;
   private readonly priceAfterDiscountBps: bigint;
+  private readonly oracleFloor: QuotedSwap;
   private readonly collateralDebitBuffer: bigint;
   private readonly flashLoanFeeBps: bigint;
   private readonly saleLimit: bigint;
@@ -66,6 +81,13 @@ export class AavePosition {
     this.priceAfterDiscountBps = BPS - BigInt(config.maxOraclePriceDiscountBps);
     if (this.priceAfterDiscountBps <= 0n)
       throw new AaveInputError(AaveInputIssue.InvalidDiscount);
+    // Keep the rate as a fraction so only the final token amounts are rounded.
+    this.oracleFloor = {
+      bought:
+        this.collateral.price * this.debt.unit * this.priceAfterDiscountBps,
+      sold: this.debt.price * this.collateral.unit * BPS,
+      fee: 0n,
+    };
 
     // Rounding can use extra collateral and approval. The market only pays out the amount we sell.
     const approvedSupply = min(
@@ -152,15 +174,21 @@ export class AavePosition {
     );
   }
 
+  /** Smallest loan whose rounded repayment covers the requested debt tokens. */
+  private loanForBuy(buy: bigint) {
+    return ((buy - 1n) * BPS) / (BPS + this.flashLoanFeeBps) + 1n;
+  }
+
   /** Returns the most collateral the borrower can spend for the requested debt tokens at the lowest allowed price. */
   private oracleSaleLimit(buy: bigint) {
-    const { collateral, debt } = this;
+    const { bought, sold } = this.oracleFloor;
     // The sale limit rounds down. The buffer covers any extra collateral lost when the withdrawal rounds up.
-    return (
-      (buy * debt.price * collateral.unit * BPS) /
-        (collateral.price * debt.unit * this.priceAfterDiscountBps) -
-      this.collateralDebitBuffer
-    );
+    return (buy * sold) / bought - this.collateralDebitBuffer;
+  }
+
+  /** Returns the most collateral a SELL quote can spend, including fees, within the borrower's price and withdrawal limits. */
+  sellBudget(buy: bigint) {
+    return min(this.oracleSaleLimit(buy), this.saleLimit);
   }
 
   /** Estimates the flash loan amount needed to reach the target health factor before we have an Orderbook quote. */
@@ -180,12 +208,9 @@ export class AavePosition {
 
     // Even a position just below the refreshed target must be able to sell one collateral unit.
     const minDebit = 1n + this.collateralDebitBuffer;
-    const { debt } = this;
-    const minBuy = ceilDiv(
-      minDebit * collateral.price * debt.unit * priceAfterDiscountBps,
-      debt.price * collateral.unit * BPS
-    );
-    const loan = ((minBuy - 1n) * BPS) / (BPS + this.flashLoanFeeBps) + 1n;
+    const { bought, sold } = this.oracleFloor;
+    const minBuy = ceilDiv(minDebit * bought, sold);
+    const loan = this.loanForBuy(minBuy);
     if (adjustedCollateral >= this.quoteTarget * debtValue) {
       const reduction = this.minimumPrincipal(minDebit);
       const smallest = loan > reduction ? loan : reduction;
@@ -227,6 +252,30 @@ export class AavePosition {
     const debit = min(sell, saleLimit) + buffer;
     const principal = this.minimumPrincipal(debit);
     return min(this.principalLimit, principal < loan ? loan : principal);
+  }
+
+  /** Refreshing the V4 factors can already meet the borrower's target before any repayment. */
+  get isRefresh() {
+    return (
+      !!this.inputs.portfolio &&
+      this.healthFactorAfterRepayment(0n, 0n) >= this.target
+    );
+  }
+
+  /** Measure the rate only when rounding one collateral unit can consume the allowed discount. */
+  refreshRateProbe(principal: bigint) {
+    if (!this.isRefresh) return;
+    const discount = BPS - this.priceAfterDiscountBps;
+    const budget = this.oracleSaleLimit(
+      loanRepayment(principal, this.flashLoanFeeBps)
+    );
+    if (discount && budget * discount > BPS) return;
+    // Limit one unit of price rounding to one basis point of the allowed discount.
+    const sample = discount
+      ? min(this.saleLimit, ceilDiv(BPS * BPS, discount))
+      : this.saleLimit;
+    const probe = this.affordablePrincipal(this.oracleFloor, sample);
+    return probe > principal ? probe : undefined;
   }
 
   /** Checks the minimum price after fees on both versions. */
@@ -298,5 +347,95 @@ export class AavePosition {
       estimatedCollateralDebit,
       projectedHealthFactor,
     } as const;
+  }
+
+  /** Estimates and checks the BUY using the SELL price. Both prices must meet the borrower's oracle limits after fees. */
+  priceBuyFromSell(principal: bigint, buyAmount: bigint, swap: QuotedSwap) {
+    const price = this.validateQuotePrice(swap.bought, swap.sold + swap.fee);
+    if (!price.ok) return price;
+    if (swap.bought < buyAmount)
+      return quoteFailure(QuoteError.INSUFFICIENT_PROCEEDS);
+
+    // A SELL can buy more than the lender needs. The BUY covers only the principal and loan fee.
+    const sellAmount = sellCostForBuy(buyAmount, swap);
+    const checks = this.validateNewBuy({ principal, buyAmount, sellAmount });
+    return checks.ok ? { ...checks, sellAmount } : checks;
+  }
+
+  /** Calculates the largest loan the available collateral can cover at the quoted rate after both fees. */
+  private affordablePrincipal(swap: QuotedSwap, budget = this.saleLimit) {
+    const available = budget - swap.fee;
+    if (available <= 0n) return 0n;
+
+    const proceeds = (available * swap.bought) / swap.sold;
+    // Part of the debt tokens we buy goes to the flash lender as a fee.
+    const rate = BPS + this.flashLoanFeeBps;
+    return min(this.principalLimit, (proceeds * BPS) / rate);
+  }
+
+  /** Ignoring rounding gives a lower bound. Each borrowed unit reduces debt but costs collateral at the quoted rate. */
+  private minimumAtRate(swap: QuotedSwap, fixed: bigint) {
+    const { collateral, debt, quoteTarget } = this;
+    // Put both assets and the other reserves on the same scale.
+    const unit = debt.unit * collateral.unit * BPS;
+    const cost =
+      collateral.price * this.collateralFactor * debt.unit * HEALTH_FACTOR_UNIT;
+    const benefit = debt.price * quoteTarget * collateral.unit * BPS;
+    const deficit =
+      (this.otherDebt * quoteTarget -
+        this.otherAdjustedCollateral * HEALTH_FACTOR_UNIT) *
+        unit +
+      (debt.balance + this.debtRoundingBuffer) * benefit -
+      (collateral.balance - fixed) * cost;
+    if (deficit <= 0n) return 1n;
+
+    const scale = swap.bought * BPS;
+    const gain =
+      benefit * scale - cost * swap.sold * (BPS + this.flashLoanFeeBps);
+    // Full repayment clears the rounding buffer even if no partial loan works.
+    return gain > 0n
+      ? min(debt.balance, ceilDiv(deficit * scale, gain))
+      : debt.balance;
+  }
+
+  /** Estimates a viable repayment and its collateral cost after fees. Rounding can leave gaps between valid amounts. */
+  findRepaymentForQuote(swap: QuotedSwap, validPrincipal?: bigint) {
+    const limit = validPrincipal ?? this.affordablePrincipal(swap);
+    const { sold, bought } = this.oracleFloor;
+    const spread = sold * swap.bought - bought * swap.sold;
+    const fixed = swap.fee + this.collateralDebitBuffer;
+    if (spread < 0n || (spread === 0n && fixed > 0n)) return;
+
+    // Even before rounding, the price difference must cover the fixed cost.
+    const cover = (cost: bigint) =>
+      this.loanForBuy(ceilDiv(cost * bought * swap.bought, spread));
+    const feeMinimum = fixed ? cover(fixed) : 1n;
+    const healthMinimum = this.minimumAtRate(swap, fixed);
+    let principal = feeMinimum > healthMinimum ? feeMinimum : healthMinimum;
+    // Cancel the whole collateral units common to both rates. Near parity the remainder changes much less often.
+    const whole = swap.sold / swap.bought;
+    const remainder = sold - whole * bought;
+    // Bound the work as for a binary search over uint256. If the prices barely differ,
+    // cover one extra collateral unit on the last try so rounding cannot exceed the price floor.
+    for (let step = 0; step <= 256 && principal <= limit; step++) {
+      if (step === 256 && fixed) principal = min(limit, cover(fixed + 1n));
+      const buyAmount = loanRepayment(principal, this.flashLoanFeeBps);
+      const sellAmount = sellCostForBuy(buyAmount, swap);
+      const debit = sellAmount + this.collateralDebitBuffer;
+      // Any larger loan spends at least this much. Skip only amounts that cannot cover this debit.
+      const forPrice = remainder
+        ? this.loanForBuy(
+            ceilDiv((debit - whole * buyAmount) * bought, remainder)
+          )
+        : 1n;
+      const forHealth = this.minimumPrincipal(debit);
+      const next = forPrice > forHealth ? forPrice : forHealth;
+      if (next <= principal) {
+        const check = this.validateNewBuy({ principal, buyAmount, sellAmount });
+        return check.ok ? { principal, sellAmount } : undefined;
+      }
+      principal = next;
+    }
+    return;
   }
 }
