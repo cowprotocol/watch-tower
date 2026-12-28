@@ -183,26 +183,28 @@ export async function run(options: RunOptions) {
 
   let exitCode = 0;
   try {
-    const chainContexts = await Promise.all(
+    const results = await Promise.allSettled(
       networks.map((network) => {
-        const { name } = network;
-        log.info(`Starting chain ${name}...`);
-        return ChainContext.init(
-          {
-            ...options,
-            ...network,
-          },
-          storage
-        );
+        log.info(`Starting chain ${network.name}...`);
+        return ChainContext.init({ ...options, ...network }, storage);
       })
     );
 
-    // Set the chain contexts on the API server
-    api?.setChainContexts(chainContexts);
-
-    // Warm up each chain and then run its block watcher. Failures are
-    // contained per chain, so a bad RPC endpoint cannot stop the others.
+    // Never watch a chain with an incomplete registry or skip its saved checkpoint.
+    const chainContexts: ChainContext[] = [];
+    const failed: string[] = [];
+    results.forEach((result, index) => {
+      if (result.status === "fulfilled") {
+        chainContexts.push(result.value);
+      } else {
+        const { name } = networks[index];
+        failed.push(name);
+        log.error(`Could not initialize chain ${name}`, result.reason);
+      }
+    });
+    api?.setChainContexts(chainContexts, failed);
     exitCode = await warmUpChains(chainContexts, { oneShot });
+    if (failed.length) exitCode = 1;
   } catch (error) {
     log.error("Unexpected error thrown when running watchtower", error);
     exitCode = 1;

@@ -13,6 +13,7 @@ export class ApiService {
   protected server: Server | null = null;
 
   protected chainContexts: ChainContext[] = [];
+  private failedNetworks: string[] = [];
 
   private static _instance: ApiService | undefined;
 
@@ -37,6 +38,14 @@ export class ApiService {
     });
     this.app.get("/health", async (_req: Request, res: Response) => {
       const health = ChainContext.health;
+      if (this.failedNetworks.length) {
+        res.status(503).send({
+          ...health,
+          overallHealth: false,
+          failedNetworks: this.failedNetworks,
+        });
+        return;
+      }
       res.status(health.overallHealth ? 200 : 503).send(health);
     });
     this.app.use("/config", (_req: Request, res: Response) => {
@@ -113,7 +122,11 @@ export class ApiService {
     });
   }
 
-  setChainContexts(chainContexts: ChainContext[]) {
+  setChainContexts(
+    chainContexts: ChainContext[],
+    failedNetworks: string[] = []
+  ) {
+    this.failedNetworks = failedNetworks;
     this.chainContexts = chainContexts;
   }
 
