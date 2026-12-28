@@ -312,27 +312,17 @@ export class ChainContext {
           log.debug(`Found ${events.length} events`);
         }
 
-        // Get relevant block numbers to process (the ones with relevant events)
-        const eventsByBlock = events.reduce<
-          Record<number, ConditionalOrderCreatedEvent[]>
-        >((acc, event) => {
-          const events = acc[event.blockNumber];
-          if (events) {
-            events.push(event);
-          } else {
-            acc[event.blockNumber] = [event];
-          }
-
-          return acc;
-        }, {});
-
-        // Process blocks in order
-        for (const blockNumberKey of Object.keys(eventsByBlock).sort()) {
-          const blockNumber = Number(blockNumberKey);
+        const eventsByBlock = new Map<number, ConditionalOrderCreatedEvent[]>();
+        for (const event of events) {
+          const group = eventsByBlock.get(event.blockNumber);
+          if (group) group.push(event);
+          else eventsByBlock.set(event.blockNumber, [event]);
+        }
+        for (const [blockNumber, blockEvents] of eventsByBlock) {
           await processBlockAndPersist({
             context: this,
             blockNumber,
-            events: eventsByBlock[blockNumber],
+            events: blockEvents,
             currentBlock,
             log,
             provider,
@@ -720,6 +710,8 @@ async function pollContractForEvents(
     topics: [topic],
   });
 
+  // Both startup and live catch-up can receive several blocks in one response.
+  logs.sort((a, b) => a.blockNumber - b.blockNumber);
   return logs.reduce<ConditionalOrderCreatedEvent[]>((acc, event) => {
     try {
       const decoded = composableCow.interface.decodeEventLog(
