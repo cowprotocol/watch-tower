@@ -60,6 +60,12 @@ export type ConditionalOrder = {
    * The transaction hash that created the conditional order (useful for debugging purposes)
    */
   tx: string;
+  /** Last registration applied by the handler, to avoid refreshing it during replay. */
+  registrationLog?: {
+    blockNumber: number;
+    blockHash: string;
+    logIndex: number;
+  };
 
   /**
    * The parameters of the conditional order

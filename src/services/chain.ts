@@ -1,3 +1,4 @@
+import type { OrderHandler } from "../domain/handlers";
 import {
   ApiBaseUrls,
   setGlobalAdapter,
@@ -112,6 +113,7 @@ export class ChainContext {
   readonly dryRun: boolean;
   readonly watchdogTimeout: number;
   readonly addresses?: string[];
+  readonly orderHandler?: OrderHandler;
   readonly processEveryNumBlocks: number;
 
   private sync: ChainSync;
