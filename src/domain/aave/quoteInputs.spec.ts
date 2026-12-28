@@ -53,7 +53,13 @@ const BLOCK = 123;
 /** Creates a test reader for V3 or V4 with a mock provider that checks the block on every contract call. */
 function marketReader(
   version: AaveVersion,
-  { reserveCount = 3, collateralSupply = 63, flashLoans = true } = {}
+  {
+    reserveCount = 3,
+    collateralSupply = 63,
+    flashLoans = true,
+    secondaryActive = true,
+    premium = 0,
+  } = {}
 ) {
   const statuses = jest.fn((id: ethers.BigNumber) => [!id.eq(1), !id.isZero()]);
   const provider = new ethers.providers.StaticJsonRpcProvider(undefined, 1);
@@ -137,6 +143,7 @@ function marketReader(
     });
   } else {
     serve(market, spoke, {
+      getUserLastRiskPremium: () => [premium],
       getReserveCount: () => [reserveCount],
       ORACLE: () => [oracle],
       getReserve: ([reserveId]) => {
@@ -166,7 +173,10 @@ function marketReader(
     serve(oracle, AaveV4Oracle__factory.createInterface(), {
       getReservePrice: () => [300],
     });
-    serve(collateralHub, hub, { getAssetLiquidity: () => [46] });
+    serve(collateralHub, hub, {
+      getAssetLiquidity: () => [46],
+      getSpokeConfig: () => [[0, 0, 0, secondaryActive, false]],
+    });
     serve(debtHub, hub, { previewRestoreByShares: () => [3] });
   }
 
@@ -253,6 +263,24 @@ it("values all V4 positions with refreshed collateral factors and reads each sel
     debtRoundingBuffer: 3n,
   });
 });
+
+it.each([0, 1])(
+  "checks inactive secondary debt with stored premium %i",
+  async (premium) => {
+    const reader = marketReader(AaveVersion.V4, {
+      secondaryActive: false,
+      premium,
+    });
+    if (premium)
+      await expect(reader.load()).rejects.toThrow(
+        AaveInputIssue.InactiveDebtSpoke
+      );
+    else
+      await expect(reader.load()).resolves.toMatchObject({
+        portfolio: { zeroRiskCover: { other: 303n, selected: true } },
+      });
+  }
+);
 
 it("rejects missing V4 reserve IDs and unverified Protector code", async () => {
   const reader = marketReader(AaveVersion.V4);

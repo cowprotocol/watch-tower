@@ -15,8 +15,11 @@ function sizing(
     collateralLiquidity = 100n,
     allowance = 100n,
     collateralDebitBuffer = 1,
+    collateralFactorBps = 8000,
+    debtRoundingBuffer = 1n,
     otherAdjustedCollateral = 0n,
     otherDebt = 0n,
+    inactiveDebt = false,
   } = {}
 ) {
   const inputs = decodedQuoteInputs({
@@ -31,7 +34,7 @@ function sizing(
       collateralBalance: 100,
       allowance,
       collateralDebitBuffer,
-      collateralFactorBps: 8000,
+      collateralFactorBps,
     },
   });
 
@@ -42,11 +45,14 @@ function sizing(
       borrower: ethers.constants.AddressZero,
       flashLiquidity,
       collateralLiquidity,
-      debtRoundingBuffer: 1n,
+      debtRoundingBuffer,
     },
     portfolio:
       version === AaveVersion.V4
         ? {
+            zeroRiskCover: inactiveDebt
+              ? { other: 0n, selected: true }
+              : undefined,
             collateralReserveId: "0",
             debtReserveId: "7",
             otherAdjustedCollateral,
@@ -55,6 +61,22 @@ function sizing(
         : undefined,
   });
 }
+
+it("requires zero-risk collateral to cover inactive debt after the sale", () => {
+  const position = sizing(AaveVersion.V4, {
+    inactiveDebt: true,
+    otherAdjustedCollateral: 300n,
+    otherDebt: 120n,
+    collateralDebitBuffer: 0,
+    debtRoundingBuffer: 0n,
+  });
+  const loan = { principal: 50n, buyAmount: 50n };
+  expect(position.validateNewBuy({ ...loan, sellAmount: 25n }).ok).toBe(true);
+  expect(position.validateNewBuy({ ...loan, sellAmount: 26n })).toMatchObject({
+    code: QuoteError.PAIR_UNREACHABLE,
+    reason: AaveInputIssue.InactiveDebtSpoke,
+  });
+});
 
 it("keeps other collateral and debt when projecting a selected repayment", () => {
   const position = sizing(AaveVersion.V4, {
@@ -193,6 +215,22 @@ it("requires a V4 repayment to reduce debt after rounding even if the refreshed 
   // Selling one whole collateral unit plus one rounding unit needs at least four debt units at this price.
   const buffered = sizing(AaveVersion.V4, { otherAdjustedCollateral: 5n });
   expect(buffered.planRepayment()).toBe(4n);
+  // A refreshed factor of 10% leaves the account at 2.0, just short of the 2.001 margin.
+  const nearTarget = sizing(AaveVersion.V4, {
+    collateralFactorBps: 1000,
+    otherAdjustedCollateral: 140n,
+  });
+  expect(nearTarget.planRepayment()).toBe(4n);
+  expect(
+    sizing(AaveVersion.V4, {
+      ...refreshed,
+      debtRoundingBuffer: 4n,
+    }).validateBuy({
+      principal: 4n,
+      buyAmount: 4n,
+      sellAmount: 1n,
+    })
+  ).toMatchObject({ code: QuoteError.LOAN_UNAVAILABLE });
   const check = (buyAmount: bigint) =>
     buffered.validateNewBuy({
       principal: buyAmount,

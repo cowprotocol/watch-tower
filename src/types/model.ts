@@ -64,6 +64,12 @@ export type ConditionalOrder = OrderState & {
 
   /** Hash of the registration transaction. For a Protector, this is the most recent registration under the same ID. */
   tx: string;
+  /** Last registration applied by the handler, to avoid refreshing it during replay. */
+  registrationLog?: {
+    blockNumber: number;
+    blockHash: string;
+    logIndex: number;
+  };
 
   /**
    * The parameters of the conditional order
@@ -178,6 +184,7 @@ export type OrdersPerOwner = Map<Owner, Set<ConditionalOrder>>;
 
 /** Watchtower's record of one chain's conditional orders, signed requests and last processed block. */
 export class Registry {
+  private pendingWrite = Promise.resolve();
   version = CONDITIONAL_ORDER_REGISTRY_VERSION;
   ownerOrders: OrdersPerOwner;
   storage: DBService;
@@ -267,7 +274,7 @@ export class Registry {
   }
 
   /** Saves the conditional orders, signed requests and last processed block in a single database write. */
-  public async write(): Promise<void> {
+  public async write(options?: { sync: boolean }): Promise<void> {
     const payloads: SavedPayloads = Object.create(null);
     const batch = this.storage.getDB().batch();
     /** Queues a database write for this network, or a deletion if the value is undefined. */
@@ -296,7 +303,10 @@ export class Registry {
         ? JSON.stringify(this.lastProcessedBlock)
         : undefined
     );
-    await batch.write();
+    const write = this.pendingWrite.then(() => batch.write(options ?? {}));
+    // A failed save must reach its caller and still allow the next snapshot to be written.
+    this.pendingWrite = write.catch(() => undefined);
+    await write;
 
     this.logger.debug(
       `${this.network}@${this.lastProcessedBlock?.number}:v${this.version}${

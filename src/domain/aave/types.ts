@@ -60,6 +60,8 @@ export type AaveOrderAttempt =
 
 /** The repayment details Watchtower saves for one Protector's conditional order. */
 export type AaveRuleState = {
+  /** Earliest time to contact the Orderbook again after a rejection or rate limit. */
+  retryAfter?: number;
   attempt?: AaveOrderAttempt;
   /** ID of the last accepted order that expired unfilled while the borrower still needed protection. */
   previousMiss?: string;

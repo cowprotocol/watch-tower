@@ -31,7 +31,6 @@ it("validates and refreshes a custom registration and polls the updated order", 
     address: address.toLowerCase(),
     registration,
     poll,
-    previewHints: new WeakMap(),
   };
   const ownerOrders = new Map<string, Set<ConditionalOrder>>();
   const registry = {
@@ -52,12 +51,14 @@ it("validates and refreshes a custom registration and polls the updated order", 
     "ConditionalOrderCreated",
     [owner, [address, constants.HashZero, "0x"]]
   );
-  for (const tx of ["invalid", "first", "edited", "edited"]) {
+  for (const tx of ["invalid", "first", "edited", "first", "edited"]) {
     await processNewOrderEvent(context, {
       ...log,
       address: owner,
       transactionHash: utils.id(tx),
       blockNumber: 1,
+      blockHash: constants.HashZero,
+      logIndex: tx === "edited" ? 1 : 0,
     } as providers.Log);
   }
   expect(registry.write).toHaveBeenCalledTimes(2);
@@ -73,6 +74,17 @@ it("validates and refreshes a custom registration and polls the updated order", 
   );
   expect(orderHandler.previewHints?.get(rule)?.tx).toBe(rule.tx);
   expect(rule.pollResult).toBeUndefined();
+  registration.isValid.mockImplementationOnce(() => {
+    throw Error("invalid config");
+  });
+  await expect(
+    processNewOrderEvent(context, {
+      ...log,
+      address: owner,
+      transactionHash: utils.id("next"),
+      blockNumber: 2,
+    } as providers.Log)
+  ).rejects.toThrow("invalid config");
 });
 
 it("stores private handler data separately and omits it from public output", () => {
