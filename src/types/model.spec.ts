@@ -250,6 +250,33 @@ describe("Registry persistence", () => {
     return { registry, order };
   }
 
+  it("writes overlapping snapshots in order and recovers from a failed write", async () => {
+    const registry = await load();
+    const first = db.batch();
+    const next = db.batch();
+    const nextWrite = jest.spyOn(next, "write");
+    jest
+      .spyOn(db, "batch")
+      .mockReturnValueOnce(first)
+      .mockReturnValueOnce(next);
+    let fail!: (error: Error) => void;
+    jest.spyOn(first, "write").mockImplementationOnce(
+      () =>
+        new Promise<void>((_, reject) => {
+          fail = reject;
+        })
+    );
+    const pending = registry.write();
+    const second = registry.write({ sync: true });
+    await Promise.resolve();
+    expect(nextWrite).not.toHaveBeenCalled();
+    fail(Error("disk busy"));
+    await expect(pending).rejects.toThrow("disk busy");
+    await second;
+    expect(nextWrite).toHaveBeenCalledWith({ sync: true });
+    await first.close();
+  });
+
   it("restores a pending order and its checkpoint without exposing its signed request", async () => {
     const write = jest.spyOn(db, "batch");
     const { registry, order } = await storePendingOrder();

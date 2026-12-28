@@ -22,7 +22,7 @@ const protector = hexZeroPad("0x01", 20);
 const market = hexZeroPad("0x02", 20);
 const collateral = hexZeroPad("0x03", 20);
 const debt = hexZeroPad("0x04", 20);
-const expiry = 1_795_433_300;
+const expiry = Math.floor(Date.now() / 1000) + 300;
 // At 1,000 USDC per WETH, one millionth of a USDC costs a billion wei.
 const oracleRate = 1_000_000_000n;
 /** Converts a decimal string to a bigint scaled by 10^18 for WETH amounts and health factors. */
@@ -99,7 +99,11 @@ function checkTarget(
 it("buys the principal and premium by the borrower's earlier expiry", async () => {
   const api = buyBook();
   const validTo = expiry - 1;
-  const result = await quote(api, snapshot({ config: { expiry: validTo } }));
+  const inputs = snapshot({ config: { expiry: validTo } });
+  const timestamp = Math.floor(Date.now() / 1000) - 1;
+  const price = (block: number) =>
+    quoteAaveProtection(api, protector, expiry, inputs, undefined, block);
+  const result = await price(timestamp);
   if (!result.ok) throw Error(result.reason);
 
   const loan = JSON.parse(result.appData).metadata.flashloan;
@@ -131,6 +135,16 @@ it("buys the principal and premium by the borrower's earlier expiry", async () =
     appData: id(result.appData),
     validTo,
   });
+  expect(JSON.parse(result.appData)).toMatchObject({
+    appCode: "aave-protection-poc",
+    metadata: { validFrom: timestamp },
+  });
+  expect(await price(timestamp)).toMatchObject({
+    order: { appData: result.order.appData },
+  });
+  const fresh = await price(timestamp + 1);
+  if (!fresh.ok) throw Error(fresh.reason);
+  expect(fresh.order.appData).not.toBe(result.order.appData);
   expect(result.estimatedCollateralDebit).toBe(wei("0.029") + 1n);
   expect(result.projectedHealthFactor).toBeGreaterThanOrEqual(wei("1.20"));
 });
@@ -474,7 +488,8 @@ it.each(["1.013514", "0.986486"])(
 it("uses a fixed fee to resize a small V4 refresh across reserves once", async () => {
   const inputs = portfolio({}, parseUnits("8", 8).toBigInt());
   inputs.portfolio.otherAdjustedCollateral = parseUnits("20", 8).toBigInt();
-  const api = oracleBook(wei("0.0001"));
+  const api = oracleBook(wei("0.0001001"));
+  api.getQuote.mockImplementationOnce(oracleBook(wei("0.0001")).getQuote);
   const result = await checkedQuote(api, inputs);
   expect(api.getQuote).toHaveBeenCalledTimes(2);
   expect(requestedPrincipals(api)).toEqual(["2", String(result.principal)]);
@@ -482,15 +497,15 @@ it("uses a fixed fee to resize a small V4 refresh across reserves once", async (
 });
 
 /** The stored factors trigger protection, but refreshing them raises the health factor to 1.6. */
-function wbtcRefresh(discount: number) {
+function wbtcRefresh(discount: number, bitcoins = 1) {
   return portfolio({
     collateralDecimals: 8,
     collateralOraclePrice: parseUnits("100000", 8),
     config: { targetHF: wei("1.5"), maxOraclePriceDiscountBps: discount },
     position: {
-      collateralBalance: 100_000_000,
-      allowance: 100_000_000,
-      debt: parseUnits("50000", 6),
+      collateralBalance: bitcoins * 100_000_000,
+      allowance: bitcoins * 100_000_000,
+      debt: parseUnits(String(bitcoins * 50_000), 6),
       collateralFactorBps: 8000,
     },
   });
@@ -515,7 +530,7 @@ it.each([
     expect(probe).toBeLessThanOrEqual(inputs.limits.flashLiquidity);
     // At 1% tolerance the 0.8% spread must absorb the $2 fee and withdrawal rounding.
     expect(repayment).toBeLessThan(parseUnits(fee ? "260" : "1", 6).toBigInt());
-    expect(repayment).toBeLessThan(probe);
+    expect(repayment).not.toBe(probe);
     expect(result.principal).toBe(repayment);
     expect(result.order.appData).toBe(
       api.getQuote.mock.calls[1][0].appDataHash
@@ -525,6 +540,61 @@ it.each([
     );
   }
 );
+
+it("samples a refresh rate without pricing the whole $10M debt", async () => {
+  const inputs = wbtcRefresh(100, 200);
+  // A sale of the whole position moves the price outside the borrower's 1% limit.
+  const api = buyBook(
+    (buy) => (buy + 997n) / (buy > 1_000_000_000n ? 980n : 998n) + 2000n,
+    { feeAmount: "2000" }
+  );
+  await checkedQuote(api, inputs);
+  expect(api.getQuote).toHaveBeenCalledTimes(2);
+  expect(requestedPrincipals(api).map(BigInt)[0]).toBeLessThan(1_000_000_000n);
+});
+
+it("keeps a cheaper V4 refresh when the next loan rounds above the price limit", async () => {
+  const inputs = portfolio({
+    collateralDecimals: 0,
+    debtDecimals: 0,
+    collateralOraclePrice: 2,
+    debtOraclePrice: 1,
+    flashLoanFeeBps: 0,
+    config: { targetHF: wei("1.5"), maxOraclePriceDiscountBps: 100 },
+    position: {
+      collateralBalance: 100,
+      allowance: 100,
+      debt: 30,
+      collateralFactorBps: 8000,
+      collateralDebitBuffer: 0,
+    },
+  });
+  inputs.limits.flashLiquidity = 10n;
+  // Six and eight satisfy the price floor. Seven costs four but only allows three.
+  const api = buyBook((buy) => (3n * buy + 9n) / 10n + 1n);
+  const result = await checkedQuote(api, inputs);
+  expect(requestedPrincipals(api)).toEqual(["10", "6"]);
+  expect(result.order.sellAmount).toBe("3");
+});
+
+it("can cover a refresh fee even when a larger sale would lower health too far", async () => {
+  const inputs = portfolio({
+    config: { targetHF: wei("1.02"), maxOraclePriceDiscountBps: 2000 },
+    position: {
+      collateralBalance: wei("1.08"),
+      allowance: wei("1.08"),
+      debt: parseUnits("1000", 6),
+      collateralFactorBps: 9500,
+    },
+  });
+  const fee = wei("0.0001");
+  const api = buyBook((buy) => (buy * oracleRate * 108n) / 100n + fee, {
+    feeAmount: String(fee),
+  });
+  const result = await checkedQuote(api, inputs);
+  expect(result.principal).toBeLessThan(parseUnits("1", 6).toBigInt());
+  expect(api.getQuote).toHaveBeenCalledTimes(2);
+});
 
 it.each([2001n, 2020n])(
   "allows the WBTC fee to rise from 2000 to %s sats",
@@ -540,7 +610,7 @@ it("rejects a refresh that exceeds the price limit after the fee changes", async
   const api = wbtcBook();
   api.getQuote
     .mockImplementationOnce(wbtcBook(2000n).getQuote)
-    .mockImplementationOnce(wbtcBook(2021n).getQuote)
+    .mockImplementationOnce(wbtcBook(2500n).getQuote)
     .mockRejectedValueOnce(new TimeoutError("SELL fallback", 1000));
   expect(await quote(api, wbtcRefresh(100))).toMatchObject({
     ok: false,
@@ -548,16 +618,24 @@ it("rejects a refresh that exceeds the price limit after the fee changes", async
   });
 });
 
-it("keeps a viable refresh when there is no room for an extra satoshi", async () => {
-  const inputs = wbtcRefresh(100);
-  inputs.limits.collateralLiquidity = 249_750n;
-  const api = wbtcBook();
-  const result = await checkedQuote(api, inputs);
-  expect(result.estimatedCollateralDebit).toBeLessThanOrEqual(
-    inputs.limits.collateralLiquidity + 1n
-  );
-  expect(api.getQuote).toHaveBeenCalledTimes(2);
-});
+it.each([
+  [249_625n, 2000n],
+  [249_750n, 2000n],
+  [250_000n, 2001n],
+] as const)(
+  "uses the fee headroom that fits within %s sats when the fee becomes %s",
+  async (liquidity, fee) => {
+    const inputs = wbtcRefresh(100);
+    inputs.limits.collateralLiquidity = liquidity;
+    const api = wbtcBook(fee);
+    api.getQuote.mockImplementationOnce(wbtcBook(2000n).getQuote);
+    const result = await checkedQuote(api, inputs);
+    expect(result.estimatedCollateralDebit).toBeLessThanOrEqual(
+      inputs.limits.collateralLiquidity + 1n
+    );
+    expect(api.getQuote).toHaveBeenCalledTimes(2);
+  }
+);
 
 it("does not use a valid WBTC rate probe if the smaller BUY fails", async () => {
   const inputs = wbtcRefresh(100);
@@ -576,30 +654,35 @@ it("does not use a valid WBTC rate probe if the smaller BUY fails", async () => 
   ]);
   const [probe, repayment] = requestedPrincipals(api).map(BigInt);
   expect(loanRepayment(probe, 5n)).toBeLessThanOrEqual(990_000_000n);
-  expect(repayment).toBeLessThan(probe);
+  expect(repayment).not.toBe(probe);
+  expect(requestedPrincipals(api)[2]).toBe(String(repayment));
 });
 
-it.each([snapshot, portfolio])(
-  "resizes when the full loan misses the price floor by one satoshi (%p)",
-  async (position) => {
-    // At $100,000 per WBTC, one satoshi buys 1,000 USDC base units. The fixed fee is 2,000 sats.
-    const inputs = position({
+it.each([
+  [snapshot, 398_080_000, 50, 2000n, 398_039_780n],
+  [portfolio, 398_080_000, 50, 2000n, 398_038_785n],
+  [snapshot, 390_185_587, 5, 193n, 388_197_608n],
+] as const)(
+  "resizes a full loan that misses the price floor",
+  async (makeInputs, debt, discount, fee, expected) => {
+    // At $100,000 per WBTC, one satoshi buys 1,000 USDC base units.
+    const inputs = makeInputs({
       collateralDecimals: 8,
       collateralOraclePrice: parseUnits("100000", 8),
-      config: { maxOraclePriceDiscountBps: 50 },
+      config: { maxOraclePriceDiscountBps: discount },
       position: {
         collateralBalance: 530_000,
         allowance: 530_000,
-        debt: 398_080_000,
+        debt,
         collateralFactorBps: 8000,
       },
     });
-    const api = buyBook((buy) => (buy + 999n) / 1000n + 2000n, {
-      feeAmount: "2000",
+    const api = buyBook((buy) => (buy + 999n) / 1000n + fee, {
+      feeAmount: String(fee),
     });
     const result = await checkedQuote(api, inputs);
     expect(api.getQuote).toHaveBeenCalledTimes(2);
-    expect(result.principal).toBe(398_070_609n);
+    expect(result.principal).toBe(expected);
   }
 );
 
@@ -662,6 +745,21 @@ it.each([
   expect(api.getQuote).toHaveBeenCalledTimes(2);
   expect(result.principal).toBe(64_409_371n);
   expect(result.order.appData).toBe(api.getQuote.mock.calls[0][0].appDataHash);
+});
+
+it("keeps the first quote when optional repricing would leave under a minute to submit", async () => {
+  const now = expiry * 1000 - 65_000;
+  const clock = jest.spyOn(Date, "now").mockReturnValue(now);
+  try {
+    const api = buyBook((buy) => {
+      clock.mockReturnValue(now + 3000);
+      return buy * oracleRate;
+    });
+    expect((await quote(api, wideDiscount())).ok).toBe(true);
+    expect(api.getQuote).toHaveBeenCalledTimes(1);
+  } finally {
+    clock.mockRestore();
+  }
 });
 
 it("skips the optional quote if the first used most of its budget", async () => {

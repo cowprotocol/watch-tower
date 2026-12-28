@@ -138,7 +138,11 @@ async function postSavedOrder(
       blockTimestamp,
       validTo + ORDER_STATUS_GRACE_SECONDS
     );
-    if (cooldown !== undefined) return retryAt(cooldown, reason);
+    if (cooldown !== undefined) {
+      aave.retryAfter = cooldown;
+      await context.registry.write({ sync: true });
+      return retryAt(cooldown, reason);
+    }
 
     // None of these errors confirms a rejection. The original request stays pending.
     if (
@@ -152,10 +156,10 @@ async function postSavedOrder(
 
     // A rejected first submission leaves no live order to track.
     delete aave.attempt;
-    return retryAt(
-      orderBookTime(blockTimestamp) + DEFAULT_ORDERBOOK_RETRY_SECONDS,
-      reason
-    );
+    aave.retryAfter =
+      orderBookTime(blockTimestamp) + DEFAULT_ORDERBOOK_RETRY_SECONDS;
+    await context.registry.write({ sync: true });
+    return retryAt(aave.retryAfter, reason);
   }
 
   // A database failure after a reply must not be handled as a lost Orderbook response.
@@ -184,11 +188,15 @@ export async function submitOrder(
   const registration = rule.tx;
   const aave: AaveRuleState = (rule.aave ??= {});
 
+  if (aave.retryAfter && orderBookTime(poll.blockTimestamp) < aave.retryAfter)
+    return retryAt(aave.retryAfter, "Aave Orderbook cooldown");
+  delete aave.retryAfter;
+
   // Other polls need to see the pending order while the database write is still in progress.
   aave.attempt = attempt;
   try {
     const time = metrics.orderTimer(context.chainId);
-    await time("save", () => context.registry.write());
+    await time("save", () => context.registry.write({ sync: true }));
   } catch (error) {
     delete aave.attempt;
     throw error;

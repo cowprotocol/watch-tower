@@ -9,6 +9,7 @@ import { ChainContext } from "../../services/chain";
 import { ComposableCoW__factory, ConditionalOrder } from "../../types";
 import { initLogging, metrics } from "../../utils";
 import { AaveRegistration } from "../aave/registration";
+import { checkForAndPlaceOrder } from "../polling";
 import { FilterPolicy } from "../polling/filtering/policy";
 import { processNewOrderEvent } from ".";
 
@@ -32,6 +33,7 @@ function fixture() {
     ownerOrders: new Map<string, Set<ConditionalOrder>>(),
     network: "1",
     write: jest.fn(),
+    prune: () => 0,
   };
   const context = {
     registry,
@@ -161,3 +163,35 @@ it("tracks two Protectors separately and ignores a duplicate order from another 
   expect(registry.ownerOrders.get(owner)?.size).toBe(2);
   expect(registry.write).toHaveBeenCalledTimes(3);
 });
+
+it.each(["DROP", "SKIP"] as const)(
+  "honors the selected owner with default %s and a dropped edit",
+  async (defaultAction) => {
+    const { context, register, registry } = fixture();
+    const poll = jest
+      .fn()
+      .mockResolvedValue({ result: PollResultCode.TRY_NEXT_BLOCK });
+    Object.assign(context, {
+      orderHandler: { ...context.orderHandler, poll },
+      addresses: [owner],
+      filterPolicy: new FilterPolicy({
+        defaultAction,
+        owners: { [emitter]: "ACCEPT" },
+        transactions: { [ethers.utils.id("dropped")]: "DROP" },
+      }),
+    });
+    const block = { number: 12, timestamp: 100 } as providers.Block;
+    await register();
+    await checkForAndPlaceOrder(context, block);
+    expect(poll).toHaveBeenCalledTimes(1);
+    await register({ tx: "dropped" });
+    expect(Array.from(registry.ownerOrders.get(owner) ?? [])).toMatchObject([
+      { tx: ethers.utils.id("dropped") },
+    ]);
+    await checkForAndPlaceOrder(context, block);
+    expect(poll).toHaveBeenCalledTimes(1);
+    await register({ tx: "accepted" });
+    await checkForAndPlaceOrder(context, block);
+    expect(poll).toHaveBeenCalledTimes(2);
+  }
+);
