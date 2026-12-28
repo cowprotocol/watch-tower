@@ -4,12 +4,20 @@ import { initLogging } from "../utils";
 import { ChainContext } from "./chain";
 import type { DBService } from "./storage";
 
+jest.mock("ethers", () => {
+  const ethers = jest.requireActual("ethers");
+  return {
+    ...ethers,
+    providers: { ...ethers.providers, WebSocketProvider: jest.fn() },
+  };
+});
+
 beforeAll(() => initLogging({ logLevel: "ERROR" }));
 afterEach(() => jest.restoreAllMocks());
 
 const rpc = "https://example.invalid/v3/AbC123?token=XyZ";
 
-async function start() {
+async function start(url = rpc) {
   jest
     .spyOn(providers.JsonRpcProvider.prototype, "detectNetwork")
     .mockResolvedValue({ chainId: 1, name: "homestead" });
@@ -18,7 +26,7 @@ async function start() {
   jest.spyOn(Registry, "load").mockResolvedValue(registry);
   return ChainContext.init(
     {
-      rpc,
+      rpc: url,
       deploymentBlock: 99,
       pageSize: 2,
       processEveryNumBlocks: 101,
@@ -27,6 +35,21 @@ async function start() {
     storage
   );
 }
+
+it("preserves the case of the RPC path and query string", async () => {
+  const { provider } = await start();
+  expect((provider as providers.JsonRpcProvider).connection.url).toBe(rpc);
+});
+
+it("selects WebSockets without changing the URL", async () => {
+  const url = "WSS://example.invalid/AbC123?token=XyZ";
+  const socket = jest.mocked(providers.WebSocketProvider);
+  socket.mockImplementationOnce(() => {
+    throw new Error("socket selected");
+  });
+  await expect(start(url)).rejects.toThrow("socket selected");
+  expect(socket).toHaveBeenCalledWith(url);
+});
 
 it("replays block 99 before 100 even when the RPC returns logs in reverse order", async () => {
   const context = await start();
