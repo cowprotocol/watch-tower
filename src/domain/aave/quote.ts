@@ -15,9 +15,8 @@ import {
 import { ethers } from "ethers";
 
 import { TimeoutError, withTimeout } from "../../utils/timeout";
-import { retryAfterEpoch } from "../orderbook/recovery";
 import { needsQuote, type AaveQuoteInputs } from "./market";
-import { BPS, ceilDiv } from "./math";
+import { BPS } from "./math";
 import { AavePosition, loanRepayment } from "./position";
 import {
   AaveInputError,
@@ -40,11 +39,10 @@ const pairErrors = new Set<string>([
   PriceEstimationError.errorType.UNSUPPORTED_TOKEN,
   PriceEstimationError.errorType.NO_LIQUIDITY,
   PriceEstimationError.errorType.UNSUPPORTED_ORDER_TYPE,
-  // SDK 9 doesn't include these pricing errors.
-  "InsufficientLiquidity",
-  "TokenTemporarilySuspended",
-  "TradingOutsideAllowedWindow",
-  "SellAmountDoesNotCoverFee",
+  PriceEstimationError.errorType.INSUFFICIENT_LIQUIDITY,
+  PriceEstimationError.errorType.TOKEN_TEMPORARILY_SUSPENDED,
+  PriceEstimationError.errorType.TRADING_OUTSIDE_ALLOWED_WINDOW,
+  PriceEstimationError.errorType.SELL_AMOUNT_DOES_NOT_COVER_FEE,
 ]);
 
 /** Only pair-specific pricing errors allow another quote. Service failures and invalid replies stop the poll. */
@@ -85,7 +83,8 @@ export async function quoteAaveProtection(
   protector: string,
   validTo: number,
   inputs: AaveQuoteInputs,
-  timeoutMs = AAVE_REQUEST_TIMEOUT_MS
+  timeoutMs = AAVE_REQUEST_TIMEOUT_MS,
+  blockTimestamp?: number
 ) {
   if (!needsQuote(inputs) || !inputs.limits)
     return quoteFailure(QuoteError.QUOTE_UNAVAILABLE);
@@ -98,7 +97,11 @@ export async function quoteAaveProtection(
 
   // The first estimate uses the oracle price and the borrower's discount limit. The Orderbook price may change how much we repay.
   const principal = sizing.planRepayment();
+  const now = Math.floor(Date.now() / 1000);
   const request = {
+    principal,
+    // Different blocks can share the borrower's expiry. Keep retries identical without delaying auction entry.
+    validFrom: Math.min(blockTimestamp ?? now, now),
     api,
     protector,
     inputs,
@@ -123,19 +126,23 @@ export async function quoteAaveProtection(
   if (buyResult.ok || !inputs.portfolio) return buyResult;
   const buyTimedOut = buyResult.code === QuoteError.QUOTE_TIMEOUT;
 
-  // The SELL quote tells us how many debt tokens the available collateral would buy. We use that rate for the original loan amount.
-  const buy = loanRepayment(principal, inputs.flashLoanFeeBps.toBigInt());
+  // Keep the loan and its signed metadata in sync if a resized BUY timed out.
+  const fallbackPrincipal = request.principal;
+  const buy = loanRepayment(
+    fallbackPrincipal,
+    inputs.flashLoanFeeBps.toBigInt()
+  );
   const budget = sizing.sellBudget(buy);
   if (budget <= 0n)
     return buyTimedOut ? buyResult : quoteFailure(QuoteError.PAIR_UNREACHABLE);
   try {
     const { swap, ...quote } = await fetchProtectionQuote(
       request,
-      principal,
+      fallbackPrincipal,
       deadline,
       budget
     );
-    const priced = sizing.priceBuyFromSell(principal, buy, swap);
+    const priced = sizing.priceBuyFromSell(fallbackPrincipal, buy, swap);
     if (!priced.ok) {
       if (buyTimedOut) return buyResult;
       // When the SELL buys too little, the earlier BUY error may explain why the borrower can't reach the target health factor.
@@ -162,6 +169,8 @@ export async function quoteAaveProtection(
 
 /** The Orderbook client, Protector address, position data and expiry shared by all quotes for this repayment. */
 type PricingRequest = {
+  principal: bigint;
+  validFrom: number;
   api: Pick<OrderBookApi, "getQuote">;
   protector: string;
   inputs: AaveQuoteInputs;
@@ -177,6 +186,7 @@ async function priceBuyWithOneResize(
 ) {
   /** Returns the quoted amounts and the result of checking them against the borrower's limits. */
   const price = async (amount: bigint) => {
+    request.principal = amount;
     const { swap, ...quote } = await fetchProtectionQuote(
       request,
       amount,
@@ -190,34 +200,58 @@ async function priceBuyWithOneResize(
     return { swap, result: checks.ok ? { ...quote, ...checks } : checks };
   };
 
+  function refreshSize(
+    swap: Parameters<AavePosition["findRepaymentForQuote"]>[0]
+  ) {
+    const size = (extraFee: bigint) =>
+      sizing.findRepaymentForQuote({ ...swap, fee: swap.fee + extraFee });
+    // A one-unit fee should not double just to reserve a 1% margin.
+    let high = (swap.fee * REFRESH_FEE_MARGIN_BPS) / BPS;
+    const padded = size(high);
+    if (padded || !high) return padded;
+    let low = 0n;
+    let best = size(low);
+    if (!best) return;
+    // If liquidity can't cover the full buffer, keep as much of it as fits.
+    while (high - low > 1n) {
+      const mid = (low + high) / 2n;
+      const candidate = size(mid);
+      if (candidate) {
+        low = mid;
+        best = candidate;
+      } else high = mid;
+    }
+    return best;
+  }
+
   const probe = sizing.refreshRateProbe(principal);
   if (probe) {
     // Only use the larger BUY to measure the rate. Its order must never be submitted.
     const { swap } = await fetchProtectionQuote(request, probe, deadline);
-    // Pad only the estimated fee. The second BUY must still pass the original price check.
-    const margin = ceilDiv(swap.fee * REFRESH_FEE_MARGIN_BPS, BPS);
-    const fees = margin ? [swap.fee + margin, swap.fee] : [swap.fee];
-    for (const fee of fees) {
-      const resized = sizing.findRepaymentForQuote({ ...swap, fee });
-      if (resized && resized.principal < probe)
-        return (await price(resized.principal)).result;
-    }
-    return quoteFailure(QuoteError.PAIR_UNREACHABLE);
+    const resized = refreshSize(swap);
+    if (!resized) return quoteFailure(QuoteError.PAIR_UNREACHABLE);
+    return (await price(resized.principal)).result;
   }
 
   const start = Date.now();
   const { swap, result } = await price(principal);
-  const resized = sizing.findRepaymentForQuote(
-    swap,
-    result.ok ? principal : undefined
-  );
+  const resized =
+    !result.ok && sizing.isRefresh
+      ? refreshSize(swap)
+      : sizing.findRepaymentForQuote(swap, result.ok ? principal : undefined);
   if (!resized || resized.principal === principal) return result;
   // A fixed fee can make a small repayment too expensive. A new amount needs fresh appData.
   if (!result.ok) return (await price(resized.principal)).result;
 
   // Skip an optional quote if another request like the first would exhaust the budget.
   const now = Date.now();
-  if (deadline - now <= now - start) return result;
+  const submissionDeadline = request.validTo * 1000 - 60_000;
+  const optionalDeadline = Math.min(
+    deadline,
+    submissionDeadline - (now - start)
+  );
+  if (optionalDeadline - now <= now - start) return result;
+  deadline = optionalDeadline;
   const cost = swap.sold + swap.fee;
   const saving = cost - resized.sellAmount;
   if (saving * BPS < cost * MIN_REQUOTE_SAVINGS_BPS) return result;
@@ -229,19 +263,15 @@ async function priceBuyWithOneResize(
       ? smaller
       : result;
   } catch (error) {
-    // A cooldown also applies to the first quote.
-    if (
-      retryAfterEpoch(error, Math.floor(now / 1000), request.validTo) !==
-      undefined
-    )
-      throw error;
+    // Shared Orderbook errors also apply to the original quote.
+    if (error instanceof OrderBookApiError) unavailablePair(error);
     return result;
   }
 }
 
 /** Requests a BUY quote, or a SELL quote if sellBudget is set. Checks the reply and builds a proposed BUY order. */
 async function fetchProtectionQuote(
-  { api, protector, inputs, validTo }: PricingRequest,
+  { api, protector, inputs, validTo, validFrom }: PricingRequest,
   principal: bigint,
   deadline: number,
   sellBudget?: bigint
@@ -255,6 +285,7 @@ async function fetchProtectionQuote(
   const document = await appDataSdk.generateAppDataDoc({
     appCode: "aave-protection-poc",
     metadata: {
+      validFrom,
       flashloan: {
         liquidityProvider: flashLender,
         protocolAdapter: protector,

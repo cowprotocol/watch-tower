@@ -64,6 +64,8 @@ export type AaveRuleState = {
   currentMarket?: string;
   /** Index where the next poll starts checking pairs. */
   nextPair?: number;
+  /** Earliest time to contact the Orderbook again after a rejection or rate limit. */
+  retryAfter?: number;
   attempt?: AaveOrderAttempt;
   /** ID of the last accepted order that expired unfilled while the borrower still needed protection. */
   previousMiss?: string;

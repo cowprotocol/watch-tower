@@ -70,7 +70,7 @@ For [DAppNode](https://dappnode.com), the watch-tower is available as a package.
 
 #### Requirements
 
-- `node` (`>= v16.18.0`)
+- `node` (`>= v18.0.0`, with built-in `fetch`)
 - `yarn`
 
 #### CLI
@@ -202,7 +202,7 @@ The `/api/version` endpoint, exposes the information in the `package.json`. This
 
 ### Requirements
 
-- `node` (`>= v16.18.0`)
+- `node` (`>= v18.0.0`, with built-in `fetch`)
 - `yarn`
 - `npm`
 

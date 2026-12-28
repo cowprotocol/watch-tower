@@ -1,5 +1,5 @@
 import type { PollResultErrors } from "@cowprotocol/sdk-composable";
-import { constants, type providers } from "ethers";
+import type { providers } from "ethers";
 
 import type { HandlerPoll } from "../handlers";
 import {
@@ -20,7 +20,7 @@ import {
 import { prepareAaveOrder } from "./preview";
 import { quoteAaveProtection } from "./quote";
 import { AAVE_REQUEST_TIMEOUT_MS } from "./request";
-import { trackOrder } from "./tracking";
+import { hasLiveOrder, trackOrder } from "./tracking";
 import { AaveRegistration } from "./registration";
 import { validSignature } from "./savedOrder";
 import { AaveVersion, AttemptState } from "./types";
@@ -42,10 +42,17 @@ export async function pollAaveProtection(
   poll: HandlerPoll
 ): Promise<PollResultErrors> {
   const { context, owner, rule, blockNumber, blockTimestamp, deadline } = poll;
-  if (!AaveRegistration.isValid(context, owner, rule))
+  if (!AaveRegistration.isValid(context, owner, rule)) {
+    const validTo = rule.aave?.attempt?.validTo;
+    if (validTo !== undefined && blockTimestamp < validTo)
+      return retryAt(
+        validTo,
+        "Waiting for the outstanding Aave order to expire"
+      );
     return stop(
       "Invalid Aave registration. Check the Protector, emitter and rule parameters."
     );
+  }
   if (running.has(rule)) return retry("Aave poll already in progress");
 
   // Count the config and pair reads once per poll, excluding time spent waiting for quotes.
@@ -87,9 +94,7 @@ export async function pollAaveProtection(
         )
       );
       if (!context.dryRun && rule.aave?.attempt && rule.tx === registration) {
-        if (snapshot.market === constants.AddressZero)
-          delete rule.aave.currentMarket;
-        else rule.aave.currentMarket = snapshot.market;
+        rule.aave.currentMarket = snapshot.market;
       }
       return {
         ...snapshot,
@@ -100,6 +105,12 @@ export async function pollAaveProtection(
 
     // Tracking a saved order can resend it. Dry runs skip tracking and only preview a new repayment.
     const tracked = !context.dryRun && rule.aave?.attempt;
+    if (
+      !tracked &&
+      rule.aave?.retryAfter &&
+      orderBookTime(blockTimestamp) < rule.aave.retryAfter
+    )
+      return retryAt(rule.aave.retryAfter, "Aave Orderbook cooldown");
     if (!tracked) return await quoteAndSubmit(poll, protector, readPairs);
 
     // An edit can move or remove a pair. Keep tracking the UID until it closes.
@@ -133,9 +144,9 @@ export async function pollAaveProtection(
       rule.aave?.attempt?.uid === tracked.uid &&
       !rule.aave.currentMarket &&
       rule.tx === registration &&
-      blockTimestamp <= tracked.validTo
+      blockTimestamp < tracked.validTo
     )
-      await readPairs();
+      await readPairs().catch(() => undefined);
     return result;
   } catch (error) {
     const cooldown = retryAfterEpoch(
@@ -166,7 +177,7 @@ function nextPairIndex(index: number, count: number) {
 async function selectAaveRepayment(
   { pairs, read }: Pairs,
   deadline: number,
-  start: number,
+  nextPair: number | undefined,
   quotePair: (
     inputs: AaveQuoteInputs,
     budget: number
@@ -177,6 +188,7 @@ async function selectAaveRepayment(
     reason,
     nextPair,
   });
+  const start = nextPair ?? 0;
   let reason = "";
   let retryPair: number | undefined;
   let checked = 0;
@@ -186,10 +198,12 @@ async function selectAaveRepayment(
       const inputs = await read(index);
       if (!inputs.needsProtection)
         return unavailable("Aave position is outside its protection trigger");
-      // Leave time for a fallback and signature verification even for large lists.
-      const budget = Math.floor(
-        (deadline - Date.now()) / Math.min(3, pairs.length - checked + 1)
-      );
+      // A deferred pair gets the full request window on its next turn.
+      const remaining = deadline - Date.now();
+      const resumed = checked === 0 && nextPair !== undefined;
+      const budget = resumed
+        ? Math.min(remaining, AAVE_REQUEST_TIMEOUT_MS)
+        : Math.floor(remaining / Math.min(3, pairs.length - checked + 1));
       if (budget <= 0) break;
       const { limits, position } = inputs;
       if (!limits) {
@@ -204,29 +218,42 @@ async function selectAaveRepayment(
         checked++;
         return { ok: true as const, inputs, limits, quote, checked, index };
       }
-      // Retry a timed-out pair first if earlier quotes cut its time short.
-      if (quote.code === QuoteError.QUOTE_TIMEOUT && checked > 0)
+      if (
+        quote.code === QuoteError.QUOTE_TIMEOUT &&
+        (checked > 0 ||
+          (budget < AAVE_REQUEST_TIMEOUT_MS && Date.now() < deadline))
+      )
         retryPair ??= index;
       reason = quote.reason;
     } catch (error) {
-      if (error instanceof TimeoutError) break;
-      // A service failure stops this poll. Resume at the interrupted pair after backoff.
-      if (!(error instanceof AaveInputError))
+      if (
+        error instanceof TimeoutError ||
+        (error instanceof AaveInputError &&
+          error.issue === AaveInputIssue.PortfolioTimeout)
+      ) {
+        if (Date.now() >= deadline) break;
         return { ok: false as const, error, nextPair: index };
+      }
       // An unfamiliar rejection ends this scan, but must not pin every poll to the same pair.
-      if (error.issue === AaveInputIssue.UnknownQuoteRejection)
-        return unavailable(error.message, (index + 1) % pairs.length);
-      if (error.issue === AaveInputIssue.PortfolioTimeout) break;
-      if (!pairIssues.has(error.issue)) throw error;
+      if (
+        error instanceof AaveInputError &&
+        error.issue === AaveInputIssue.UnknownQuoteRejection
+      )
+        return unavailable(
+          error.message,
+          retryPair ?? (index + 1) % pairs.length
+        );
+      if (!(error instanceof AaveInputError) || !pairIssues.has(error.issue))
+        return { ok: false as const, error, nextPair: index };
       reason = aaveErrorReason(error);
     }
   }
   if (checked < pairs.length)
     return unavailable(
       `Aave polling budget elapsed after checking ${checked} of ${pairs.length} pairs.`,
-      (start + Math.max(checked, 1)) % pairs.length
+      retryPair ?? (start + Math.max(checked, 1)) % pairs.length
     );
-  if (pairs.length === 1) return unavailable(reason);
+  if (pairs.length === 1) return unavailable(reason, retryPair);
   const last = (start + checked - 1) % pairs.length;
   return unavailable(
     `Checked ${checked} pairs. Pair ${last + 1} failed. ${reason}`,
@@ -255,7 +282,7 @@ async function quoteAndSubmit(
   const selected = await selectAaveRepayment(
     snapshot,
     deadline,
-    rule.aave?.nextPair ?? 0,
+    rule.aave?.nextPair,
     (inputs, budget) =>
       time(
         "quote",
@@ -264,14 +291,15 @@ async function quoteAndSubmit(
         owner,
         blockTimestamp + AAVE_ORDER_VALIDITY_SECONDS,
         inputs,
-        budget
+        budget,
+        blockTimestamp
       )
   );
   if (rule.tx !== registration)
     return retry("Aave registration changed while pricing");
   if (!context.dryRun) {
-    if (!selected.ok && selected.nextPair !== undefined)
-      (rule.aave ??= {}).nextPair = selected.nextPair;
+    const resume = selected.ok ? selected.index : selected.nextPair;
+    if (resume !== undefined) (rule.aave ??= {}).nextPair = resume;
     else if (rule.aave) delete rule.aave.nextPair;
   }
   if (!selected.ok) {
@@ -351,6 +379,7 @@ async function quoteAndSubmit(
     );
 
   (rule.aave ??= {}).currentMarket = config.market;
+  delete rule.aave.nextPair;
   const nextPair = nextPairIndex(selected.index, snapshot.pairs.length);
   const submission = { ...poll, nextPair };
   return submitOrder(submission, {
@@ -380,33 +409,4 @@ async function quoteAndSubmit(
       buyAmount: payload.buyAmount,
     },
   });
-}
-
-/** Returns true if another unexpired order for this borrower has a matching original or current market, or its current market is unknown. */
-function hasLiveOrder(
-  groups: Iterable<Set<ConditionalOrder>>,
-  current: ConditionalOrder,
-  borrower: string,
-  market: string,
-  blockTimestamp: number
-) {
-  for (const orders of groups) {
-    for (const order of orders) {
-      const state = order.aave;
-      const attempt = state?.attempt;
-      if (order === current || !attempt || attempt.validTo < blockTimestamp)
-        continue;
-
-      const origin = attempt.terms.position;
-      if (origin.borrower.toLowerCase() !== borrower.toLowerCase()) continue;
-      // If the current market is unknown, any new repayment for this borrower could compete with the unexpired order.
-      if (
-        !state.currentMarket ||
-        origin.market.toLowerCase() === market.toLowerCase() ||
-        state.currentMarket.toLowerCase() === market.toLowerCase()
-      )
-        return true;
-    }
-  }
-  return false;
 }

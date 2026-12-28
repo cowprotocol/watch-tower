@@ -31,6 +31,7 @@ type ProtectorInputs = Awaited<
 /** Keep named fields from the decoded tuple, plus limits and balances for the selected pair. */
 export type AaveQuoteInputs = Omit<ProtectorInputs[number], keyof unknown[]> & {
   v3Totals?: {
+    fullRepaymentOnly?: boolean;
     otherAdjustedCollateral: bigint;
     otherDebt: bigint;
   };
@@ -48,6 +49,8 @@ export type AaveQuoteInputs = Omit<ProtectorInputs[number], keyof unknown[]> & {
   portfolio?: {
     otherAdjustedCollateral: bigint;
     otherDebt: bigint;
+    /** When a debt is inactive, only zero-risk collateral can cover the remaining debt. */
+    zeroRiskCover?: { other: bigint; selected: boolean };
     collateralReserveId: string;
     debtReserveId: string;
   };
@@ -106,7 +109,14 @@ function poolReads(pool: AaveV3Pool, blockTag: number) {
   const liquidity = cached((asset, deadline) =>
     poolLiquidity(pool, asset, blockTag, deadline)
   );
-  return { pool, flags, liquidity, blockTag };
+  const flashLiquidity = cached(async (asset, deadline) => {
+    const config = await flags(asset, deadline);
+    checkDeadline(deadline);
+    return config & ACTIVE && !(config & PAUSED) && config & FLASH_LOANS_ENABLED
+      ? liquidity(asset, deadline)
+      : 0n;
+  });
+  return { pool, flags, liquidity, flashLiquidity, blockTag };
 }
 
 /** If any collateral has zero LTV, Aave only lets the borrower move that collateral while debt remains. */
@@ -119,15 +129,18 @@ async function zeroLtvCollateral(
   // Each reserve uses two bits. The high bit marks collateral.
   const ids: number[] = [];
   const zeroLtv = new Set<string>();
-  for (let bits = data.toBigInt(), id = 0; bits; bits >>= 2n, id++)
+  let debts = 0;
+  for (let bits = data.toBigInt(), id = 0; bits; bits >>= 2n, id++) {
+    if (bits & 1n) debts++;
     if (bits & 2n) ids.push(id);
-  if (ids.length < 2) return zeroLtv;
+  }
+  if (ids.length < 2) return { zeroLtv, debts };
   await reserveBatches(ids, deadline, async (id) => {
     const token = await pool.getReserveAddressById(id, { blockTag });
     checkDeadline(deadline);
     if (((await flags(token, deadline)) & 0xffffn) === 0n) zeroLtv.add(token);
   });
-  return zeroLtv;
+  return { zeroLtv, debts };
 }
 
 /** Returns the configured Aave version (3 or 4) after checking the Protector's deployed code against the expected hash. */
@@ -219,7 +232,7 @@ async function readMarket(
   if (version === AaveVersion.V4) {
     const [portfolio] = await Promise.all([
       readV4Portfolio(protector, market, borrower, blockTag, deadline),
-      lender.flags(debtToken, deadline),
+      lender.flashLiquidity(debtToken, deadline),
     ]);
     return { ...shared, version, portfolio } as const;
   }
@@ -229,18 +242,25 @@ async function readMarket(
   const index = cached((token) =>
     v3.getReserveNormalizedVariableDebt(token, { blockTag })
   );
-  const [{ totalDebtBase, healthFactor }, zeroLtv] = await Promise.all([
-    v3.getUserAccountData(borrower, { blockTag }),
-    zeroLtvCollateral(source, borrower, deadline),
-    lender.flags(debtToken, deadline),
-    index(debtToken, deadline),
-  ]);
+  const [{ totalDebtBase, healthFactor }, collateralConfig] = await Promise.all(
+    [
+      v3.getUserAccountData(borrower, { blockTag }),
+      zeroLtvCollateral(source, borrower, deadline),
+      lender.flags(debtToken, deadline),
+      index(debtToken, deadline),
+    ]
+  );
   const debt = totalDebtBase.toBigInt();
   // The Pool rounds its average threshold. Undo the health factor's rounding to bound weighted collateral from below.
   const numerator = healthFactor.toBigInt() * debt * BPS - debt / 2n;
   const weightedCollateral =
     numerator > 0n ? ceilDiv(numerator, 10n ** 18n) : 0n;
-  const account = { debt, weightedCollateral, zeroLtv, healthFactor };
+  const account = {
+    debt,
+    weightedCollateral,
+    ...collateralConfig,
+    healthFactor,
+  };
   return { ...shared, version, account, index, liquidity } as const;
 }
 
@@ -256,16 +276,10 @@ async function readLimits(
   if (inputs.flashLender !== lender.pool.address)
     throw new AaveInputError(AaveInputIssue.ReservePairChanged);
   checkDeadline(deadline);
-  const flags = await lender.flags(debtToken, deadline);
-  checkDeadline(deadline);
-  const enabled =
-    flags & ACTIVE && !(flags & PAUSED) && flags & FLASH_LOANS_ENABLED;
-  const flash = () => (enabled ? lender.liquidity(debtToken, deadline) : 0n);
-
   if (version === AaveVersion.V4) {
     if (!pair) throw new AaveInputError(AaveInputIssue.InvalidReserveIds);
     const [flashLiquidity, { portfolio, ...limits }] = await Promise.all([
-      flash(),
+      lender.flashLiquidity(debtToken, deadline),
       shared.portfolio({ ...pair, collateralToken, debtToken }),
     ]);
     return {
@@ -276,7 +290,8 @@ async function readLimits(
   }
 
   const { position } = inputs;
-  const { weightedCollateral, debt, zeroLtv, healthFactor } = shared.account;
+  const { weightedCollateral, debt, zeroLtv, debts, healthFactor } =
+    shared.account;
   const collateral =
     (position.collateralBalance.toBigInt() *
       inputs.collateralOraclePrice.toBigInt()) /
@@ -290,9 +305,13 @@ async function readLimits(
   const otherWeightedCollateral =
     weightedCollateral - collateral * BigInt(position.collateralFactorBps);
   const canWithdraw = zeroLtv.size === 0 || zeroLtv.has(collateralToken);
+  const fullRepaymentOnly =
+    !canWithdraw && debts === 1 && debt === selectedDebt;
   const [flashLiquidity, collateralLiquidity, index] = await Promise.all([
-    flash(),
-    canWithdraw ? shared.liquidity(collateralToken, deadline) : 0n,
+    lender.flashLiquidity(debtToken, deadline),
+    canWithdraw || fullRepaymentOnly
+      ? shared.liquidity(collateralToken, deadline)
+      : 0n,
     shared.index(debtToken, deadline),
   ]);
   if (index.isZero()) throw new AaveInputError(AaveInputIssue.InvalidDebtIndex);
@@ -302,6 +321,7 @@ async function readLimits(
   return {
     ...inputs,
     v3Totals: {
+      ...(fullRepaymentOnly && { fullRepaymentOnly }),
       otherAdjustedCollateral:
         otherWeightedCollateral > 0n ? otherWeightedCollateral / BPS : 0n,
       otherDebt: debt - selectedDebt,

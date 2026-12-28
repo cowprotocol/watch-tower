@@ -13,6 +13,7 @@ export enum AaveInputIssue {
   MissingLimits = "Missing Aave market limits",
   InvalidPrice = "Invalid Aave oracle price",
   InvalidDiscount = "Invalid Aave oracle discount",
+  InactiveDebtSpoke = "An inactive V4 debt reserve cannot refresh the borrower's risk premium",
   TargetAlreadyMet = "The latest Aave collateral factor already meets the target. Refresh the position collateral configuration before selling.",
   InsufficientCollateral = "Aave collateral approval or supply cannot cover the target",
   UnreachableTarget = "Aave target health factor is unreachable even at the Aave oracle price",

@@ -57,6 +57,13 @@ const MIN_ORDER_VALIDITY_SECONDS = 60;
 const ORDER_STATUS_GRACE_SECONDS = 30;
 const HTTP_TOO_EARLY = 425; // Our Node types have no constant for HTTP 425.
 const errors = OrderPostError.errorType;
+const rotatePairErrors = new Set<string>([
+  errors.UNSUPPORTED_TOKEN,
+  errors.INSUFFICIENT_BALANCE,
+  errors.INSUFFICIENT_ALLOWANCE,
+  errors.TOO_MUCH_GAS,
+  "InsufficientLiquidity",
+]);
 
 /** Returns a poll result that schedules another check on the next block. */
 export function retry(reason: string): PollResultErrors {
@@ -168,7 +175,11 @@ async function postSavedOrder(
       blockTimestamp,
       validTo + ORDER_STATUS_GRACE_SECONDS
     );
-    if (cooldown !== undefined) return retryAt(cooldown, reason);
+    if (cooldown !== undefined) {
+      aave.retryAfter = cooldown;
+      await context.registry.write({ sync: true });
+      return retryAt(cooldown, reason);
+    }
 
     // None of these errors confirms a rejection. The original request stays pending.
     if (
@@ -190,17 +201,16 @@ async function postSavedOrder(
     // A rejected first submission leaves no live order to track.
     delete aave.attempt;
     if (
-      (type === errors.UNSUPPORTED_TOKEN ||
-        type === errors.INSUFFICIENT_BALANCE ||
-        type === errors.INSUFFICIENT_ALLOWANCE) &&
+      type &&
+      rotatePairErrors.has(type) &&
       poll.nextPair !== undefined &&
       poll.rule.tx === registration
     )
       aave.nextPair = poll.nextPair;
-    return retryAt(
-      orderBookTime(blockTimestamp) + DEFAULT_ORDERBOOK_RETRY_SECONDS,
-      reason
-    );
+    aave.retryAfter =
+      orderBookTime(blockTimestamp) + DEFAULT_ORDERBOOK_RETRY_SECONDS;
+    await context.registry.write({ sync: true });
+    return retryAt(aave.retryAfter, reason);
   }
 
   // A database failure after a reply must not be handled as a lost Orderbook response.
@@ -229,11 +239,15 @@ export async function submitOrder(
   const registration = rule.tx;
   const aave: AaveRuleState = (rule.aave ??= {});
 
+  if (aave.retryAfter && orderBookTime(poll.blockTimestamp) < aave.retryAfter)
+    return retryAt(aave.retryAfter, "Aave Orderbook cooldown");
+  delete aave.retryAfter;
+
   // Other polls need to see the pending order while the database write is still in progress.
   aave.attempt = attempt;
   try {
     const time = metrics.orderTimer(context.chainId);
-    await time("save", () => context.registry.write());
+    await time("save", () => context.registry.write({ sync: true }));
   } catch (error) {
     delete aave.attempt;
     throw error;
@@ -263,33 +277,21 @@ export async function pollTrackedOrder(
   if (blockTimestamp >= trackingUntil)
     return stop(`Aave order ${uid} tracking window elapsed`);
   const now = orderBookTime(blockTimestamp);
+  if (aave.retryAfter !== undefined && now < aave.retryAfter)
+    return retryAt(aave.retryAfter, "Waiting for the Orderbook cooldown");
   // For an accepted order, the caller checks Settlement for trades. We can skip this lookup until expiry.
   if (attempt.state === AttemptState.Accepted && now < validTo)
     return retryAt(validTo, `Aave protection order ${uid} accepted`);
 
   const timeout = remainingRequestTime(deadline, AAVE_REQUEST_TIMEOUT_MS);
   if (timeout <= 0) return retry(`Aave order ${uid} lookup budget elapsed`);
+  let order;
   try {
-    const order = await withTimeout(
+    order = await withTimeout(
       context.orderBookApi.getOrder(uid, SINGLE_ORDERBOOK_ATTEMPT),
       timeout,
       "Aave getOrder"
     );
-    if (!matchesUid(uid, order.uid))
-      return retry(`Aave orderbook returned a different UID for ${uid}`);
-    if (!Object.values(OrderStatus).includes(order.status))
-      return retry(`Aave order ${uid} has an unknown Orderbook status`);
-
-    recordOutcome(aave, attempt, AttemptState.Accepted, metricLabels);
-    const reason = `Aave protection order ${uid} ${order.status}`;
-    if (
-      order.status === OrderStatus.FULFILLED ||
-      order.status === OrderStatus.CANCELLED
-    )
-      return stop(reason);
-
-    // The Orderbook may mark the order as expired before it records a trade.
-    return now < validTo ? retryAt(validTo, reason) : retry(reason);
   } catch (error) {
     if (
       !(error instanceof OrderBookApiError) ||
@@ -299,17 +301,38 @@ export async function pollTrackedOrder(
       const reason = `Aave order ${uid} lookup failed: ${aaveErrorReason(
         error
       )}`;
-      return cooldown === undefined ? retry(reason) : retryAt(cooldown, reason);
+      if (cooldown === undefined) return retry(reason);
+      aave.retryAfter = cooldown;
+      await context.registry.write();
+      return retryAt(cooldown, reason);
     }
+
+    // A 404 can mean the Orderbook hasn't indexed the order yet. A retry must use the same signed request.
+    if (
+      attempt.state !== AttemptState.Pending ||
+      !canPost(validTo, blockTimestamp, deadline) ||
+      !(await canResend(attempt.payload))
+    )
+      return retry(`Aave order ${uid} is not visible yet`);
+
+    return postSavedOrder(poll, aave, attempt, Submission.Resend);
   }
+  if (!matchesUid(uid, order.uid))
+    return retry(`Aave orderbook returned a different UID for ${uid}`);
+  if (!Object.values(OrderStatus).includes(order.status))
+    return retry(`Aave order ${uid} has an unknown Orderbook status`);
 
-  // A 404 can mean the Orderbook hasn't indexed the order yet. A retry must use the same signed request.
+  if (attempt.state !== AttemptState.Accepted) {
+    recordOutcome(aave, attempt, AttemptState.Accepted, metricLabels);
+    await context.registry.write();
+  }
+  const reason = `Aave protection order ${uid} ${order.status}`;
   if (
-    attempt.state !== AttemptState.Pending ||
-    !canPost(validTo, blockTimestamp, deadline) ||
-    !(await canResend(attempt.payload))
+    order.status === OrderStatus.FULFILLED ||
+    order.status === OrderStatus.CANCELLED
   )
-    return retry(`Aave order ${uid} is not visible yet`);
+    return stop(reason);
 
-  return postSavedOrder(poll, aave, attempt, Submission.Resend);
+  // The Orderbook may mark the order as expired before it records a trade.
+  return now < validTo ? retryAt(validTo, reason) : retry(reason);
 }

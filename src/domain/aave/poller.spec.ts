@@ -28,6 +28,8 @@ import {
 import { GPV2SETTLEMENT, initLogging, TimeoutError } from "../../utils";
 import { processNewOrderEvent } from "../events";
 import { checkForAndPlaceOrder } from "../polling";
+import { FilterPolicy } from "../polling/filtering/policy";
+import * as quote from "./quote";
 import * as ordinary from "../polling/poll";
 import { encodeQuoteInputs, sampleQuoteInputs } from "./fixtures/quoteInputs";
 import { AaveVersion, AttemptState } from "./types";
@@ -420,8 +422,23 @@ it.each([10, 31])(
   }
 );
 
+it("retries the selected pair first when its preview times out", async () => {
+  const f = await fixture();
+  f.state.collaterals.push(alternate);
+  f.getQuote.mockRejectedValueOnce(apiError(404, "NoLiquidity"));
+  f.sign.mockRejectedValueOnce(new TimeoutError("preview", 1000));
+  await f.poll();
+  expect(f.sendOrder).not.toHaveBeenCalled();
+  await f.restart();
+  f.getQuote.mockClear();
+  await f.poll(1);
+  expect(f.quotedTokens()[0]).toBe(alternate);
+  expect(f.sendOrder.mock.calls[0][0].sellToken).toBe(alternate);
+});
+
 it("gives a timed-out pair the first quote after a restart", async () => {
   const f = await fixture();
+  const requests = jest.spyOn(quote, "quoteAaveProtection");
   const third = address(18);
   f.state.collaterals.push(alternate, third);
   f.getQuote
@@ -436,22 +453,26 @@ it("gives a timed-out pair the first quote after a restart", async () => {
   await f.restart();
   await f.poll(1);
   expect(f.sendOrder.mock.calls[0][0].sellToken).toBe(third);
+  expect(requests.mock.calls[3][4]).toBe(15_000);
 });
 
-it.each(["UnsupportedToken", "InsufficientBalance", "InsufficientAllowance"])(
-  "tries another pair after the first submission returns %s",
-  async (type) => {
-    const f = await fixture();
-    f.state.collaterals.push(alternate);
-    f.sendOrder.mockRejectedValueOnce(apiError(400, type));
-    await f.poll();
-    await f.restart();
-    await f.poll(1);
-    expect(f.sendOrder).toHaveBeenCalledTimes(1);
-    await f.poll(3);
-    expect(f.sendOrder.mock.calls[1][0].sellToken).toBe(alternate);
-  }
-);
+it.each([
+  "UnsupportedToken",
+  "InsufficientBalance",
+  "InsufficientAllowance",
+  "TooMuchGas",
+  "InsufficientLiquidity",
+])("tries another pair after the first submission returns %s", async (type) => {
+  const f = await fixture();
+  f.state.collaterals.push(alternate);
+  f.sendOrder.mockRejectedValueOnce(apiError(400, type));
+  await f.poll();
+  await f.restart();
+  await f.poll(1);
+  expect(f.sendOrder).toHaveBeenCalledTimes(1);
+  await f.poll(3);
+  expect(f.sendOrder.mock.calls[1][0].sellToken).toBe(alternate);
+});
 
 it.each([
   "UnsupportedOrderType",
@@ -573,7 +594,8 @@ it.each([false, true])("resends the same UID (partial %s)", async (partial) => {
   f.sendOrder.mockRejectedValueOnce(Error("connection closed"));
   await f.poll();
   const original = f.rule().aave?.attempt;
-  expect(original?.state).toBe(AttemptState.Pending);
+  if (!original) throw Error("Expected a pending attempt");
+  expect(original.state).toBe(AttemptState.Pending);
   expect(original?.payload?.partiallyFillable).toBe(partial);
   expect(f.sendOrder.mock.calls[0][0].fullBalanceCheck).toBe(
     partial ? true : undefined
@@ -611,7 +633,27 @@ it.each([false, true])("resends the same UID (partial %s)", async (partial) => {
   expect(f.rule().tx).toBe(id("edited while validating"));
 
   f.read.mockImplementation(f.rpc);
+  const competitor = address(9);
+  f.context.registry.ownerOrders.set(
+    competitor,
+    new Set([
+      {
+        ...f.rule(),
+        aave: {
+          currentMarket: pool,
+          attempt: {
+            ...original,
+            state: AttemptState.Accepted,
+            payload: undefined,
+          },
+        },
+      },
+    ])
+  );
   await f.poll(3);
+  expect(f.sendOrder).toHaveBeenCalledTimes(1);
+  f.context.registry.ownerOrders.delete(competitor);
+  await f.poll(4);
   expect(f.getOrder).toHaveBeenCalledWith(original?.uid, expect.anything());
   expect(f.sendOrder.mock.calls.map(([payload]) => payload)).toEqual([
     original?.payload,
@@ -684,10 +726,8 @@ it("lets a removed pair expire before submitting its replacement", async () => {
   f.state.collaterals = [alternate];
   jest.spyOn(f.context.provider, "getLogs").mockResolvedValue([]);
   await f.poll(25);
-  expect(f.rule().aave?.attempt).toBeDefined();
-  await f.poll(26);
   expect(f.rule().aave?.attempt).toBeUndefined();
-  await f.poll(27);
+  await f.poll(26);
   expect(f.sendOrder.mock.calls[1][0].sellToken).toBe(alternate);
 });
 
@@ -833,6 +873,34 @@ it("stops at expiry even when the config still lists pairs", async () => {
   expect(f.rule()).toBeUndefined();
 });
 
+it.each(["ACCEPT", "DROP"] as const)(
+  "keeps an excluded Protector's live reservation under %s",
+  async (defaultAction) => {
+    const f = await fixture();
+    await f.poll();
+    const uid = f.rule().aave?.attempt?.uid;
+    await f.restart();
+    const other = address(9);
+    Object.assign(f.context, {
+      addresses: undefined,
+      filterPolicy: new FilterPolicy({
+        defaultAction,
+        owners: { [other]: "ACCEPT" },
+      }),
+      aaveDeployments: {
+        ...f.context.aaveDeployments,
+        [other]: f.context.aaveDeployments?.[protector],
+      },
+    });
+    await f.register(other);
+    await f.poll(1);
+    expect(f.rule().aave?.attempt?.uid).toBe(uid);
+    expect(f.sendOrder).toHaveBeenCalledTimes(1);
+    await f.poll(25);
+    expect(f.sendOrder).toHaveBeenCalledTimes(2);
+  }
+);
+
 it("discards an inactive result when a new registration arrives during its position read", async () => {
   const f = await fixture();
   f.state.collaterals = [];
@@ -869,6 +937,31 @@ it("routes an ordinary order through its own poller while exposing an Aave failu
     reason: expect.stringMatching(/trigger/i),
   });
   expect(f.sendOrder).not.toHaveBeenCalled();
+});
+
+it("keeps an ordinary order eligible after an Aave-enabled dry run", async () => {
+  const f = await fixture({ dryRun: true });
+  await f.poll();
+  const signed = await f.sign.mock.results[0].value;
+  await f.register(protector, address(10));
+  const preview = jest
+    .spyOn(ordinary, "pollConditionalOrder")
+    .mockResolvedValueOnce({
+      result: PollResultCode.TRY_AT_EPOCH,
+      epoch: now + 60,
+      reason: "wait",
+    })
+    .mockResolvedValue({ result: PollResultCode.SUCCESS, ...signed });
+  await f.poll(1);
+  await f.poll(2);
+  expect(preview).toHaveBeenCalledTimes(1);
+  await f.poll(5);
+  expect(preview).toHaveBeenCalledTimes(2);
+  await f.restart();
+  f.state.healthFactor = parseEther("1.20");
+  f.sendOrder.mockResolvedValueOnce(id("ordinary"));
+  await f.poll(6);
+  expect(f.sendOrder).toHaveBeenCalledTimes(1);
 });
 
 it("saves the registry and polls the next order when a handler rejects", async () => {
@@ -1039,8 +1132,7 @@ it.each([60, 24])(
     await advance(16000);
     await poll;
     expect(calls).toEqual(selectors);
-    if (watchdogTimeout === 60) expect(f.rule().aave?.attempt).toBeUndefined();
-    else expect(f.rule().aave?.attempt).toBeDefined();
+    expect(f.rule().aave?.attempt).toBeUndefined();
     expect(f.sendOrder).toHaveBeenCalledTimes(1);
   }
 );
@@ -1167,6 +1259,33 @@ it("gives the next owner a turn even if the first has more rules", async () => {
   const block = { number: 100, timestamp: now } as ethers.providers.Block;
   await checkForAndPlaceOrder(f.context, block, Date.now() + 24_000);
   expect(f.context.orderHandler?.resumeOwner).toBe(other);
+});
+
+it("resumes the earliest interrupted owner when parallel polls finish out of order", async () => {
+  const f = await fixture();
+  const owners = [protector, address(8), address(9), address(10)].map(
+    ethers.utils.getAddress
+  );
+  Object.assign(f.context, {
+    addresses: owners,
+    orderHandler: { ...f.context.orderHandler, concurrency: 2 },
+  });
+  for (const owner of owners.slice(1)) await f.register(owner);
+  const deadline = Date.now() + 10_000;
+  jest
+    .spyOn(protection, "pollAaveProtection")
+    .mockImplementation(async ({ owner }) => {
+      if (owner === owners[2])
+        await new Promise((resolve) => setImmediate(resolve));
+      if (owner === owners[3]) f.clock.mockReturnValue(deadline);
+      return { result: PollResultCode.TRY_NEXT_BLOCK, reason: "retry" };
+    });
+  await checkForAndPlaceOrder(
+    f.context,
+    { number: 100, timestamp: now } as ethers.providers.Block,
+    deadline
+  );
+  expect(f.context.orderHandler?.resumeOwner).toBe(owners[2]);
 });
 
 it("resumes the interrupted owner once, then gives the deferred owner a turn", async () => {

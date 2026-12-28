@@ -32,7 +32,6 @@ import { ConditionalOrder, OrderStatus } from "../../types";
 
 import {
   GPV2SETTLEMENT,
-  LoggerWithMethods,
   formatStatus,
   getLogger,
   handleOnChainCustomError,
@@ -158,6 +157,10 @@ const API_ERRORS_DROP: DropApiErrorsArray = [
 // ApiErrors.IncompatibleSigningScheme - we control this in the watch-tower
 // `AppDataHashMismatch` requires both the appData document and its hash. `postDiscreteOrder` sends only the hash.
 
+const ordinaryPreviews = new WeakMap<
+  ConditionalOrder,
+  { tx: string; result: PollResult }
+>();
 const CHUNK_SIZE = 50; // How many orders to process before saving
 /** `lastApiError` value used to scope a run of consecutive request timeouts */
 const TIMEOUT_ERROR_KEY = "Timeout";
@@ -210,7 +213,8 @@ export async function checkForAndPlaceOrder(
   let ownerCounter = 0;
   let orderCounter = 0;
   let updatedCount = 0;
-  let nextCheckpoint = CHUNK_SIZE + 1;
+  let checkpoint = Promise.resolve();
+  let firstDeferred = Infinity;
 
   const loggerParams = {
     name: "checkForAndPlaceOrder",
@@ -237,7 +241,10 @@ export async function checkForAndPlaceOrder(
       ownerNumber,
     });
 
-    const ordersPendingDelete = new Map<ConditionalOrder, string>();
+    function stopWatching(order: ConditionalOrder) {
+      conditionalOrders.delete(order);
+      metrics.activeOrdersTotal.labels(chainId.toString()).dec();
+    }
 
     log.debug(
       `Process owner ${ownerNumber}/${numOwners}. Owner=${owner}. Orders=${conditionalOrders.size}`
@@ -248,7 +255,10 @@ export async function checkForAndPlaceOrder(
     function deferIfOutOfTime(handler?: OrderHandler) {
       if (!handler?.poll || deadline === undefined || Date.now() < deadline)
         return false;
-      if (!hadFullTurn) handler.resumeOwner ??= owner;
+      if (!hadFullTurn && ownerNumber < firstDeferred) {
+        firstDeferred = ownerNumber;
+        handler.resumeOwner = owner;
+      }
       return true;
     }
 
@@ -262,17 +272,6 @@ export async function checkForAndPlaceOrder(
         orderNumber,
       });
 
-      // Advance the shared counter before awaiting the write so another owner can't start the same save.
-      if (updatedCount >= nextCheckpoint) {
-        nextCheckpoint += CHUNK_SIZE;
-        deleteOrders(ordersPendingDelete, conditionalOrders, log, chainId);
-        ordersPendingDelete.clear();
-
-        log.debug(`Processed ${updatedCount}, saving registry`);
-
-        await registry.write();
-      }
-
       // Older records lack a creation time. Start their presign timeout on the first poll.
       if (conditionalOrder.createdAtEpoch === undefined) {
         conditionalOrder.createdAtEpoch = blockTimestamp;
@@ -281,7 +280,11 @@ export async function checkForAndPlaceOrder(
       const logOrderDetails = `Processing order ${orderNumber}/${numOrders} with ID ${conditionalOrder.id} from TX ${conditionalOrder.tx} with params:`;
 
       const handler = handlerFor(context, conditionalOrder.params.handler);
-      const hints = context.dryRun ? handler?.previewHints : undefined;
+      const hints = context.dryRun
+        ? handler?.poll
+          ? (handler.previewHints ??= new WeakMap())
+          : ordinaryPreviews
+        : undefined;
       let lastHint = conditionalOrder.pollResult?.result;
       if (hints) {
         // An edit keeps the same object. Ignore the preview's next poll time if the registration transaction changed.
@@ -296,12 +299,18 @@ export async function checkForAndPlaceOrder(
           transaction: conditionalOrder.tx,
           owner,
           conditionalOrderParams: conditionalOrder.params,
+          ownerSelected: Boolean(addresses && handler?.registration),
         });
 
         switch (filterResult) {
           case policy.FilterAction.DROP:
             log.info("Dropping conditional order. Reason: AcceptPolicy: DROP");
-            ordersPendingDelete.set(conditionalOrder, conditionalOrder.tx);
+            // The saved UID still reserves its borrower and market until expiry.
+            if (
+              !context.dryRun &&
+              (conditionalOrder.aave?.attempt?.validTo ?? 0) <= blockTimestamp
+            )
+              stopWatching(conditionalOrder);
             continue;
           case policy.FilterAction.SKIP:
             log.debug("Skipping conditional order. Reason: AcceptPolicy: SKIP");
@@ -367,7 +376,7 @@ export async function checkForAndPlaceOrder(
         });
       } else {
         if (pollResult.result === PollResultCode.DONT_TRY_AGAIN) {
-          ordersPendingDelete.set(conditionalOrder, conditionalOrder.tx);
+          stopWatching(conditionalOrder);
         }
         conditionalOrder.pollResult = {
           lastExecutionTimestamp: blockTimestamp,
@@ -375,7 +384,11 @@ export async function checkForAndPlaceOrder(
           result: pollResult,
         };
       }
-      updatedCount++;
+      if (++updatedCount % CHUNK_SIZE === 0) {
+        log.debug(`Processed ${updatedCount}, saving registry`);
+        checkpoint = checkpoint.then(() => registry.write());
+        await checkpoint;
+      }
 
       const unexpectedError =
         pollResult?.result === PollResultCode.UNEXPECTED_ERROR;
@@ -399,8 +412,6 @@ export async function checkForAndPlaceOrder(
 
       hasErrors ||= unexpectedError;
     }
-
-    deleteOrders(ordersPendingDelete, conditionalOrders, log, chainId);
   }
 
   const group: Promise<void>[] = [];
@@ -460,28 +471,6 @@ export async function checkForAndPlaceOrder(
     throw new OrderPollError(
       "At least one unexpected error processing conditional orders"
     );
-  }
-}
-
-/** Deletes a conditional order only if no new registration has replaced it since the poll. */
-function deleteOrders(
-  ordersPendingDelete: Map<ConditionalOrder, string>,
-  conditionalOrders: Set<ConditionalOrder>,
-  log: LoggerWithMethods,
-  chainId: SupportedChainId
-) {
-  if (ordersPendingDelete.size)
-    log.debug(`Delete ${ordersPendingDelete.size} orders`);
-
-  for (const [conditionalOrder, tx] of ordersPendingDelete) {
-    if (conditionalOrder.tx !== tx) continue;
-    const deleted = conditionalOrders.delete(conditionalOrder);
-    const action = deleted ? "Stop Watching" : "Failed to stop watching";
-
-    log.debug(
-      `${action} conditional order ${conditionalOrder.id} from TX ${conditionalOrder.tx}`
-    );
-    metrics.activeOrdersTotal.labels(chainId.toString()).dec();
   }
 }
 
@@ -637,7 +626,7 @@ async function processConditionalOrder(
       }
 
       // Mark order as submitted
-      conditionalOrder.orders.set(orderUid, OrderStatus.SUBMITTED);
+      if (!dryRun) conditionalOrder.orders.set(orderUid, OrderStatus.SUBMITTED);
     } else {
       const orderStatus = conditionalOrder.orders.get(orderUid);
       log.info(
@@ -776,11 +765,11 @@ export async function postDiscreteOrder(params: {
       );
       metrics.orderBookDiscreteOrdersTotal.labels(...metricLabels).inc();
       log.info(`API response`, { orderUid });
-    }
 
-    // The order was accepted, so any previous backoff no longer applies
-    conditionalOrder.consecutiveApiFailures = 0;
-    conditionalOrder.lastApiError = undefined;
+      // The order was accepted, so any previous backoff no longer applies
+      conditionalOrder.consecutiveApiFailures = 0;
+      conditionalOrder.lastApiError = undefined;
+    }
   } catch (error: any) {
     let reasonError = "Error placing order in API";
 

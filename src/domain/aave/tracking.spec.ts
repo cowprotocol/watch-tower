@@ -80,15 +80,32 @@ it("keeps tracking a full-fill BUY when Settlement reports less than the signed 
   expect(f.readInputs).not.toHaveBeenCalled();
 });
 
-it("tracks a partial BUY through its last valid second without counting a miss", async () => {
+it("releases a partial BUY at expiry without counting a miss", async () => {
   const f = fixture();
   f.attempt.terms.partial = true;
   f.call.mockResolvedValue(filled(10));
   await f.poll(100, validTo - 1);
   expect(f.rule.aave?.attempt?.uid).toBe(uid);
   await f.poll(101, validTo);
+  expect(f.rule.aave?.attempt).toBeUndefined();
+  expect(f.rule.aave?.previousMiss).toBeUndefined();
+});
+
+it("releases a partial BUY when its remaining sell allowance rounds to zero", async () => {
+  const f = fixture();
+  f.attempt.terms.partial = true;
+  f.call.mockResolvedValueOnce(filled(18)).mockResolvedValueOnce(filled(19));
+  await f.poll(100, validTo - 2);
   expect(f.rule.aave?.attempt?.uid).toBe(uid);
-  await f.poll(102, validTo + 1);
+  await f.poll(101, validTo - 1);
+  expect(f.rule.aave?.attempt).toBeUndefined();
+  expect(f.rule.aave?.previousMiss).toBeUndefined();
+});
+
+it("closes an expired accepted order even if the position cannot be read", async () => {
+  const f = fixture();
+  f.readInputs.mockRejectedValue(Error("RPC unavailable"));
+  await f.poll(100, validTo);
   expect(f.rule.aave?.attempt).toBeUndefined();
   expect(f.rule.aave?.previousMiss).toBeUndefined();
 });
