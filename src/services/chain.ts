@@ -276,47 +276,17 @@ export class ChainContext {
       .set(currentBlock.number);
 
     let printSyncInfo = true; // Print sync info only once
-    let toBlock: "latest" | number = 0;
     do {
-      do {
-        toBlock = !pageSize ? "latest" : fromBlock + (pageSize - 1);
-        if (typeof toBlock === "number" && toBlock > currentBlock.number) {
-          // refresh the current block
-          currentBlock = await rpc(
-            () => provider.getBlock("latest"),
-            "getBlock latest"
-          );
-          metrics.blockHeightLatest
-            .labels(chainId.toString())
-            .set(currentBlock.number);
-          toBlock =
-            toBlock > currentBlock.number ? currentBlock.number : toBlock;
+      while (fromBlock <= currentBlock.number) {
+        const toBlock =
+          pageSize > 0
+            ? Math.min(fromBlock + pageSize - 1, currentBlock.number)
+            : currentBlock.number;
 
-          // This happens when the watch-tower has restarted and the last processed block is
-          // the current block. Therefore the `fromBlock` is the current block + 1, which is
-          // greater than the current block number. In this case, we are in sync.
-          if (fromBlock > currentBlock.number) {
-            this.sync = ChainSync.IN_SYNC;
-            break;
-          }
-
-          log.debug(
-            `Reaching tip of chain, current block number: ${currentBlock.number}`
-          );
-        }
-
-        if (printSyncInfo && typeof toBlock === "number") {
+        if (printSyncInfo) {
           printSyncInfo = false;
           log.info(
-            `🔄 Start sync with from block ${fromBlock} to ${toBlock}. Pending ${
-              toBlock - fromBlock
-            } blocks (~${Math.ceil(
-              (toBlock - fromBlock) / pageSize
-            )} pages, processing every ${
-              processEveryNumBlocks > 1
-                ? processEveryNumBlocks + " blocks"
-                : "block"
-            })`
+            `🔄 Start sync at block ${fromBlock}, tip ${currentBlock.number}, processing every ${processEveryNumBlocks} block(s)`
           );
         }
 
@@ -362,11 +332,8 @@ export class ChainContext {
           log,
         });
 
-        // only possible string value for toBlock is 'latest'
-        if (typeof toBlock === "number") {
-          fromBlock = toBlock + 1;
-        }
-      } while (toBlock !== "latest" && toBlock !== currentBlock.number);
+        fromBlock = toBlock + 1;
+      }
 
       // It may have taken some time to process the blocks, so refresh the current block number
       // and check if we are in sync
@@ -378,16 +345,17 @@ export class ChainContext {
         .labels(chainId.toString())
         .set(currentBlock.number);
 
-      // If we are in sync, let it be known
-      const lastProcessedBlockNumber = lastProcessedBlock?.number || 0;
-      if (currentBlock.number === lastProcessedBlockNumber) {
-        this.sync = ChainSync.IN_SYNC;
-      } else {
-        // Otherwise, we need to keep processing blocks
-        fromBlock = lastProcessedBlockNumber + 1;
+      if (
+        lastProcessedBlock &&
+        currentBlock.number < lastProcessedBlock.number
+      ) {
+        throw new Error(
+          `RPC tip ${currentBlock.number} is behind the saved checkpoint ${lastProcessedBlock.number}`
+        );
       }
-    } while (this.sync === ChainSync.SYNCING);
+    } while (fromBlock <= currentBlock.number);
 
+    this.sync = ChainSync.IN_SYNC;
     metrics.syncStatus.labels(chainId.toString()).set(1);
     log.info(
       `☀️ ${
