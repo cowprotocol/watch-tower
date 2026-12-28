@@ -1,0 +1,2 @@
+# TypeChain regenerates these files from the ABIs on each build.
+/src/types/generated/
