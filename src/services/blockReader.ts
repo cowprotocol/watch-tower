@@ -1,9 +1,5 @@
 import { providers, utils } from "ethers";
-import {
-  remainingRequestTime,
-  TimeoutError,
-  withTimeout,
-} from "../utils/timeout";
+import { TimeoutError, withTimeout } from "../utils/timeout";
 import { rpcReadFailures, rpcReadDuration } from "../utils/metrics";
 
 /** Maximum wait in milliseconds for each HTTP attempt. A retry gets its own timeout. */
@@ -77,6 +73,8 @@ function isMissingBlock(
 
 /** Returns hex results in request order. Rejects the whole batch if any reply is missing, invalid or reports an error. */
 function matchReplies(requests: RpcRequest[], data: unknown): string[] {
+  if (Array.isArray(data) !== requests.length > 1)
+    throw new ReadError("invalid_reply");
   const replies = Array.isArray(data) ? data : [data];
   // The server can send replies in any order, so only the ID tells us which call each reply belongs to.
   const pending = new Map(requests.map(({ id }, index) => [id, index]));
@@ -98,7 +96,12 @@ function matchReplies(requests: RpcRequest[], data: unknown): string[] {
       missingBlock = true;
       continue;
     }
-    if (typeof reply.result !== "string" || !utils.isHexString(reply.result))
+    // Chain IDs are hex quantities. Contract results and bytecode must contain whole bytes.
+    const format =
+      requests[index].method === "eth_chainId"
+        ? /^0x(?:0|[1-9a-fA-F][0-9a-fA-F]*)$/
+        : /^0x(?:[0-9a-fA-F]{2})*$/;
+    if (typeof reply.result !== "string" || !format.test(reply.result))
       throw new ReadError("invalid_reply");
     results[index] = reply.result;
   }
@@ -117,7 +120,7 @@ async function postRequests(
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(requests.length === 1 ? requests[0] : requests),
-    redirect: "error",
+    redirect: "manual",
     signal: controller.signal,
   });
   if (!response.ok) {
@@ -158,7 +161,8 @@ class BlockReader extends providers.StaticJsonRpcProvider {
     read: (provider: providers.Provider) => Promise<T>
   ): Promise<T> {
     if (this.deadline) throw new Error("Block read already in progress");
-    if (deadline <= Date.now()) throw new TimeoutError("RPC read", 0);
+    const started = Date.now();
+    if (deadline <= started) throw new TimeoutError("RPC read", 0);
     this.deadline = deadline;
     try {
       if (!this.checkedChain) {
@@ -167,7 +171,12 @@ class BlockReader extends providers.StaticJsonRpcProvider {
         ]);
         this.checkedChain = true;
       }
-      return await read(this);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new TimeoutError("RPC read", 0);
+      const result = await withTimeout(read(this), remaining, "RPC read");
+      if (Date.now() >= deadline)
+        throw new TimeoutError("RPC read", deadline - started);
+      return result;
     } catch (error) {
       // Ethers wraps eth_call failures in a contract error. Keep the timeout that caused it.
       if (
@@ -231,7 +240,9 @@ class BlockReader extends providers.StaticJsonRpcProvider {
 
   /** Times one HTTP attempt and cancels it after two seconds or when the read deadline arrives, whichever comes first. */
   private async attempt(requests: RpcRequest[], attempt: "first" | "retry") {
-    const ms = remainingRequestTime(this.deadline, READ_TIMEOUT_MS);
+    const now = Date.now();
+    const expires = Math.min(this.deadline, now + READ_TIMEOUT_MS);
+    const ms = expires - now;
     if (ms <= 0) throw new TimeoutError("RPC read", 0);
     const controller = new AbortController();
     this.active.add(controller);
@@ -242,6 +253,7 @@ class BlockReader extends providers.StaticJsonRpcProvider {
     try {
       const url = this.connection.url;
       const replies = await postRequests(url, requests, controller);
+      if (Date.now() >= expires) throw new TimeoutError("RPC read", ms);
       if (method === "eth_chainId" && Number(replies[0]) !== this.chain)
         throw new ReadError("wrong_chain");
       return replies;
@@ -264,7 +276,7 @@ class BlockReader extends providers.StaticJsonRpcProvider {
 /** Converts a failed HTTP attempt into a timeout, network error or invalid reply. Keeps errors the reader already identified. */
 function classifyFailure(error: unknown, signal: AbortSignal, ms: number) {
   // An HTTP error also aborts the response body. Keep the status code in that case.
-  if (error instanceof ReadError) return error;
+  if (error instanceof ReadError || error instanceof TimeoutError) return error;
   if (signal.aborted) return new TimeoutError("RPC read", ms);
   if (error instanceof TypeError) return new ReadError("network", true);
   return new ReadError("invalid_reply");
@@ -279,7 +291,8 @@ export function createBlockReader(
   /** Reuse one provider for sequential reads of a snapshot, each with its own deadline. */
   function forBlock(block: number) {
     const reader =
-      rpc && /^https?:\/\//i.test(rpc)
+      // Fetch rejects credentials in URLs. Use the existing provider for those endpoints.
+      rpc && /^https?:\/\//i.test(rpc) && !/^https?:\/\/[^/?#]*@/i.test(rpc)
         ? new BlockReader(rpc, chainId, block)
         : undefined;
     return async function run<T>(

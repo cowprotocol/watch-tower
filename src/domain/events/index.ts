@@ -49,7 +49,7 @@ export async function processNewOrderEvent(
       blockNumber: event.blockNumber,
     });
 
-    const { error, result } = await decodeAndAddOrder(event, context);
+    const result = await decodeAndAddOrder(event, context);
 
     if (result === RegistrationResult.Skipped) {
       log.info(
@@ -65,7 +65,6 @@ export async function processNewOrderEvent(
     }
 
     await registry.write();
-    if (error) throw Error("Error adding conditional order. Event: " + event);
   };
 
   await metrics.measureTime({
@@ -78,11 +77,11 @@ export async function processNewOrderEvent(
   });
 }
 
-/** Applies a registration or Merkle root update to the registry. Returns the last registration result and whether an error occurred. */
+/** Applies a registration or Merkle root update to the registry. */
 async function decodeAndAddOrder(
   event: providers.Log,
   context: ChainContext
-): Promise<{ error: boolean; result: RegistrationResult }> {
+): Promise<RegistrationResult> {
   const { chainId, registry } = context;
   const log = getLogger({
     name: "decodeAndAddOrder",
@@ -103,13 +102,11 @@ async function decodeAndAddOrder(
         event.topics
       ) as [string, IConditionalOrder.ConditionalOrderParamsStruct];
 
-      result = addOrder(
-        event.transactionHash,
+      result = await addOrder(
+        event,
         owner,
         toConditionalOrderParams(params),
         null,
-        event.address,
-        event.blockNumber,
         context
       );
       if (result === RegistrationResult.Added) {
@@ -142,13 +139,11 @@ async function decodeAndAddOrder(
             order as BytesLike
           );
 
-          result = addOrder(
-            event.transactionHash,
+          result = await addOrder(
+            event,
             owner,
             toConditionalOrderParams(decodedOrder[1]),
             { merkleRoot: root, path: decodedOrder[0] },
-            event.address,
-            event.blockNumber,
             context
           );
           if (result === RegistrationResult.Added) {
@@ -162,22 +157,27 @@ async function decodeAndAddOrder(
       `Error handling ConditionalOrderCreated/MerkleRootSet event for tx: ${tx}` +
         err
     );
-    return { error: true, result };
+    throw err;
   }
 
-  return { error: false, result };
+  return result;
 }
 
 /** Adds a conditional order. A repeat registration only updates the order when its handler accepts an edit. */
-function addOrder(
-  tx: string,
+async function addOrder(
+  event: providers.Log,
   owner: Owner,
   params: ConditionalOrderParams,
   proof: Proof | null,
-  composableCow: string,
-  blockNumber: number,
   context: ChainContext
-): RegistrationResult {
+): Promise<RegistrationResult> {
+  const {
+    transactionHash: tx,
+    address: composableCow,
+    blockNumber,
+    blockHash,
+    logIndex,
+  } = event;
   const { chainId, registry, filterPolicy } = context;
   const log = getLogger({ name: "addOrder", chainId, blockNumber });
   const { handler, salt, staticInput } = params;
@@ -225,7 +225,20 @@ function addOrder(
     // Replaying the same transaction must leave the next poll time alone.
     if (stored.tx === tx) return RegistrationResult.Skipped;
 
+    const last = stored.registrationLog;
+    if (last) {
+      if (last.blockHash === blockHash && logIndex <= last.logIndex)
+        return RegistrationResult.Skipped;
+      // A newer registration supersedes this one only while its block is canonical.
+      if (last.blockNumber > blockNumber) {
+        const block = await context.provider.getBlock(last.blockNumber);
+        if (!block)
+          throw Error(`Missing registration block ${last.blockNumber}`);
+        if (block.hash === last.blockHash) return RegistrationResult.Skipped;
+      }
+    }
     registration.refresh(stored, tx);
+    stored.registrationLog = { blockNumber, blockHash, logIndex };
     return RegistrationResult.Refreshed;
   }
 
@@ -239,6 +252,9 @@ function addOrder(
   const registeredOrder: StoredOrder = {
     id: conditionalOrderId,
     tx,
+    ...(registration && {
+      registrationLog: { blockNumber, blockHash, logIndex },
+    }),
     params,
     proof,
     // One conditional order can produce several orders over time. Track submitted IDs to avoid duplicates.
