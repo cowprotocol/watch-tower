@@ -77,11 +77,21 @@ export class AavePosition {
       sellLimit <= 0n ? 0n : min(sellLimit, limits.collateralLiquidity);
   }
 
+  private collateralValue(debit: bigint) {
+    const { collateral } = this;
+    return ((collateral.balance - debit) * collateral.price) / collateral.unit;
+  }
+
+  /** Aave skips updates to inactive debts only if both the stored and new premiums are zero. */
+  private zeroRiskCover(debit: bigint) {
+    const cover = this.inputs.portfolio?.zeroRiskCover;
+    if (!cover) return MAX_UINT256;
+    return cover.other + (cover.selected ? this.collateralValue(debit) : 0n);
+  }
+
   /** Calculates how much collateral counts toward the health factor after the withdrawal and any rounding. */
   private adjustedCollateralAfterDebit(debit: bigint) {
-    const { collateral } = this;
-    const value =
-      ((collateral.balance - debit) * collateral.price) / collateral.unit;
+    const value = this.collateralValue(debit);
     return this.otherAdjustedCollateral + (value * this.collateralFactor) / BPS;
   }
 
@@ -111,9 +121,11 @@ export class AavePosition {
   private minimumPrincipal(debit: bigint) {
     const { debt } = this;
     // The remaining adjusted collateral divided by the target gives the most debt the borrower can keep.
-    const allowedDebtValue =
+    const allowedDebtValue = min(
       (this.adjustedCollateralAfterDebit(debit) * HEALTH_FACTOR_UNIT) /
-      this.quoteTarget;
+        this.quoteTarget,
+      this.zeroRiskCover(debit)
+    );
     // If the other reserves use up the entire debt limit, this reserve must be repaid in full.
     if (allowedDebtValue <= this.otherDebt) return debt.balance;
 
@@ -166,17 +178,16 @@ export class AavePosition {
     if (adjustedCollateral >= this.target * debtValue && !refreshTriggered)
       throw new AaveInputError(AaveInputIssue.TargetAlreadyMet);
 
+    // Even a position just below the refreshed target must be able to sell one collateral unit.
+    const minDebit = 1n + this.collateralDebitBuffer;
+    const { debt } = this;
+    const minBuy = ceilDiv(
+      minDebit * collateral.price * debt.unit * priceAfterDiscountBps,
+      debt.price * collateral.unit * BPS
+    );
+    const loan = ((minBuy - 1n) * BPS) / (BPS + this.flashLoanFeeBps) + 1n;
     if (adjustedCollateral >= this.quoteTarget * debtValue) {
-      // Even the smallest sale needs one collateral unit plus the rounding buffer.
-      const debit = 1n + this.collateralDebitBuffer;
-      const { debt } = this;
-      const minBuy = ceilDiv(
-        debit * collateral.price * debt.unit * priceAfterDiscountBps,
-        debt.price * collateral.unit * BPS
-      );
-      // Find the first principal whose rounded-up repayment covers minBuy.
-      const loan = ((minBuy - 1n) * BPS) / (BPS + this.flashLoanFeeBps) + 1n;
-      const reduction = this.minimumPrincipal(debit);
+      const reduction = this.minimumPrincipal(minDebit);
       const smallest = loan > reduction ? loan : reduction;
       if (smallest > this.principalLimit || !saleLimit)
         throw new AaveInputError(AaveInputIssue.UnreachableTarget);
@@ -214,7 +225,8 @@ export class AavePosition {
     );
     // Withdrawal rounding can cost extra collateral even when the sale reaches its limit.
     const debit = min(sell, saleLimit) + buffer;
-    return min(this.principalLimit, this.minimumPrincipal(debit));
+    const principal = this.minimumPrincipal(debit);
+    return min(this.principalLimit, principal < loan ? loan : principal);
   }
 
   /** Checks the minimum price after fees on both versions. */
@@ -233,11 +245,6 @@ export class AavePosition {
 
   /** Reserve the quote-to-fill margin only for new orders. Saved orders use the borrower's target. */
   validateNewBuy(terms: BuyTerms) {
-    if (
-      terms.principal < this.debt.balance &&
-      terms.principal <= this.debtRoundingBuffer
-    )
-      return quoteFailure(QuoteError.LOAN_UNAVAILABLE);
     return this.validateBuy(terms, this.quoteTarget);
   }
 
@@ -249,7 +256,11 @@ export class AavePosition {
     const { inputs } = this;
     const estimatedCollateralDebit = sellAmount + this.collateralDebitBuffer;
 
-    if (principal <= 0n || principal > this.principalLimit)
+    if (
+      principal <= 0n ||
+      principal > this.principalLimit ||
+      (principal < this.debt.balance && principal <= this.debtRoundingBuffer)
+    )
       return quoteFailure(QuoteError.LOAN_UNAVAILABLE);
     if (sellAmount > this.saleLimit)
       return quoteFailure(
@@ -260,6 +271,16 @@ export class AavePosition {
 
     const price = this.validateQuotePrice(buyAmount, sellAmount);
     if (!price.ok) return price;
+
+    if (
+      inputs.portfolio?.zeroRiskCover &&
+      this.remainingDebtValue(principal) >
+        this.zeroRiskCover(estimatedCollateralDebit)
+    )
+      return quoteFailure(
+        QuoteError.PAIR_UNREACHABLE,
+        AaveInputIssue.InactiveDebtSpoke
+      );
 
     const projectedHealthFactor = this.healthFactorAfterRepayment(
       estimatedCollateralDebit,

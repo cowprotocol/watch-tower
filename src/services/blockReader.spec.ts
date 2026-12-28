@@ -60,6 +60,11 @@ it.each([
   ["a duplicate ID", [first, first]],
   ["an unknown ID", [first, reply(3, "0x22")]],
   ["a non-hex result", [first, reply(2, "invalid")]],
+  ["odd-length byte data", [first, reply(2, "0x1")]],
+  [
+    "a missing header and odd-length byte data",
+    [missingHeader, reply(2, "0x1")],
+  ],
   ["a contract error", [first, reverted]],
   ["a missing header and a revert", [missingHeader, reverted]],
   ["a missing header and a missing reply", [missingHeader]],
@@ -93,6 +98,14 @@ it.each([
   expect(send).toHaveBeenCalledTimes(2);
 });
 
+it("rejects an array response to a single request", async () => {
+  const send = mockRpc().mockResolvedValueOnce(response([first]));
+  await expect(
+    read(block, deadline(), (p) => p.getCode(address, block))
+  ).rejects.toThrow("invalid_reply");
+  expect(send).toHaveBeenCalledTimes(2);
+});
+
 it("does not retry a missing header on the chain ID check", async () => {
   const send = jest
     .spyOn(global, "fetch")
@@ -114,6 +127,40 @@ it("retries the same batch at the same block when the backend lacks the header",
   expect((await rpcReadFailures.get()).values).toMatchObject([
     { labels, value: 1 },
   ]);
+});
+
+it.each([
+  [-32000, "header not found"],
+  [-32001, "Unknown block"],
+  [-32001, "block not found: 0x7b"],
+  [-32000, "block not found: 123"],
+  [-32000, "Block not found"],
+  [-32000, "block 123 is not executed (last executed: 122)"],
+] as const)("retries a lagging node (%i, %s)", async (code, message) => {
+  const error = { code, message };
+  const send = mockRpc()
+    .mockResolvedValueOnce(response({ ...missingHeader, error }))
+    .mockResolvedValueOnce(response(first));
+  await expect(
+    read(block, deadline(), (p) => p.getCode(address, block))
+  ).resolves.toBe("0x11");
+  expect(send).toHaveBeenCalledTimes(3);
+});
+
+it.each([
+  "block not found: 124",
+  "block not found: 0x7c",
+  "block 123 is not executed (last executed: 123)",
+  "pruned history unavailable",
+])("does not retry %s", async (message) => {
+  const error = { code: -32000, message };
+  const send = mockRpc().mockResolvedValueOnce(
+    response({ ...missingHeader, error })
+  );
+  await expect(
+    read(block, deadline(), (p) => p.getCode(address, block))
+  ).rejects.toThrow("rpc_error");
+  expect(send).toHaveBeenCalledTimes(2);
 });
 
 it("stops after one retry when a single read keeps returning unknown block", async () => {
@@ -172,6 +219,7 @@ it.each([
   [503, false, 2],
   [503, true, 1],
   [429, true, 1],
+  [308, false, 1],
 ] as const)(
   "HTTP %i with Retry-After %s makes %i attempts",
   async (status, delayed, attempts) => {
@@ -184,6 +232,7 @@ it.each([
     );
     // The chain check succeeds before the batch fails.
     expect(send).toHaveBeenCalledTimes(1 + attempts);
+    if (status === 308) expect(send.mock.calls[1][1]?.redirect).toBe("manual");
     const labels = { chain_id: "1", method: "batch", reason: "http_" + status };
     const { values } = await rpcReadFailures.get();
     expect(values).toMatchObject([{ labels, value: attempts }]);
@@ -195,6 +244,59 @@ const stall: typeof fetch = (_, options) =>
   new Promise((_resolve, reject) =>
     options?.signal?.addEventListener("abort", reject)
   );
+
+it.each([500, 2500])(
+  "discards a late reply with a %ims budget",
+  async (budget) => {
+    const start = Date.now();
+    const clock = jest.spyOn(Date, "now").mockReturnValue(start);
+    const late = response(reply(0, "0x1"));
+    jest.spyOn(late, "json").mockImplementation(async () => {
+      clock.mockReturnValue(start + Math.min(budget, 2000));
+      return reply(0, "0x1");
+    });
+    const send = jest
+      .spyOn(global, "fetch")
+      .mockResolvedValueOnce(late)
+      .mockResolvedValueOnce(response(reply(0, "0x1")));
+    const result = read(block, start + budget, async () => true);
+    if (budget <= 2000)
+      await expect(result).rejects.toBeInstanceOf(TimeoutError);
+    else await expect(result).resolves.toBe(true);
+    expect(send).toHaveBeenCalledTimes(budget <= 2000 ? 1 : 2);
+  }
+);
+
+it("stops waiting for a stalled callback after the chain check", async () => {
+  jest.useFakeTimers({ doNotFake: ["setImmediate", "performance"] });
+  mockRpc();
+  const result = read(
+    block,
+    Date.now() + 500,
+    () => new Promise<never>(() => undefined)
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  jest.advanceTimersByTime(500);
+  await expect(result).rejects.toBeInstanceOf(TimeoutError);
+});
+
+it("uses the chain provider for RPC URLs with userinfo", async () => {
+  const run = createBlockReader(provider, 1, "https://user@rpc.invalid");
+  await expect(
+    run(block, deadline(), async (p) => p === provider)
+  ).resolves.toBe(true);
+});
+
+it("discards a result if the read callback finishes after the deadline", async () => {
+  mockRpc();
+  const end = deadline();
+  await expect(
+    read(block, end, async () => {
+      jest.spyOn(Date, "now").mockReturnValue(end);
+      return true;
+    })
+  ).rejects.toBeInstanceOf(TimeoutError);
+});
 
 it("reports the actual wait when the deadline rules out a retry", async () => {
   jest.useFakeTimers({ doNotFake: ["performance"] });

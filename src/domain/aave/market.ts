@@ -42,6 +42,8 @@ export type AaveQuoteInputs = ProtectorInputs & {
   portfolio?: {
     otherAdjustedCollateral: bigint;
     otherDebt: bigint;
+    /** When a debt is inactive, only zero-risk collateral can cover the remaining debt. */
+    zeroRiskCover?: { other: bigint; selected: boolean };
     collateralReserveId: string;
     debtReserveId: string;
   };
