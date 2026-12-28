@@ -148,11 +148,20 @@ export async function run(options: RunOptions) {
   // Open the database
   const storage = DBService.getInstance(databasePath);
 
+  const pending = new Set(networks);
+  const contexts: ChainContext[] = [];
+  const updateReadiness = () =>
+    api?.setChainContexts(
+      [...contexts],
+      Array.from(pending, (n) => n.name)
+    );
+
   // Start the API server if it's not disabled
   let api: ApiService | undefined;
   if (!disableApi) {
     log.info("Starting Rest API server...");
     api = ApiService.getInstance(apiPort);
+    updateReadiness();
     await api.start();
   }
 
@@ -184,27 +193,30 @@ export async function run(options: RunOptions) {
   let exitCode = 0;
   try {
     const results = await Promise.allSettled(
-      networks.map((network) => {
+      networks.map(async (network) => {
         log.info(`Starting chain ${network.name}...`);
-        return ChainContext.init({ ...options, ...network }, storage);
+        let chain: ChainContext;
+        try {
+          chain = await ChainContext.init({ ...options, ...network }, storage);
+        } catch (error) {
+          log.error(`Could not initialize chain ${network.name}`, error);
+          return false;
+        }
+
+        contexts.push(chain);
+        pending.delete(network);
+        updateReadiness();
+        return warmUpChain(
+          chain,
+          oneShot,
+          oneShot
+            ? WARM_UP_BACKOFF
+            : { ...WARM_UP_BACKOFF, attempts: Infinity },
+          log
+        );
       })
     );
-
-    // Never watch a chain with an incomplete registry or skip its saved checkpoint.
-    const chainContexts: ChainContext[] = [];
-    const failed: string[] = [];
-    results.forEach((result, index) => {
-      if (result.status === "fulfilled") {
-        chainContexts.push(result.value);
-      } else {
-        const { name } = networks[index];
-        failed.push(name);
-        log.error(`Could not initialize chain ${name}`, result.reason);
-      }
-    });
-    api?.setChainContexts(chainContexts, failed);
-    exitCode = await warmUpChains(chainContexts, { oneShot });
-    if (failed.length) exitCode = 1;
+    if (results.some((r) => r.status === "rejected" || !r.value)) exitCode = 1;
   } catch (error) {
     log.error("Unexpected error thrown when running watchtower", error);
     exitCode = 1;

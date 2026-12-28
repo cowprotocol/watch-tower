@@ -161,17 +161,28 @@ describe("run", () => {
       });
 
       const ready = healthy(100);
+      let rejectDiscovery!: (error: Error) => void;
+      const slow = new Promise<ChainContext>((_, reject) => {
+        rejectDiscovery = reject;
+      });
       jest
         .spyOn(ChainContext, "init")
-        .mockRejectedValueOnce(Error("Missing order registry for network 1"))
+        .mockReturnValueOnce(slow)
         .mockResolvedValueOnce(ready as unknown as ChainContext);
       const options = {
         oneShot,
         networks: [{ name: "mainnet" }, { name: "gnosis" }],
       } as RunOptions;
-      await expect(run(options)).rejects.toThrow("exit 1");
-      expect(api.setChainContexts).toHaveBeenCalledWith([ready], ["mainnet"]);
+      const running = run(options);
+      await new Promise((resolve) => setImmediate(resolve));
       expect(ready.warmUp).toHaveBeenCalledWith(oneShot);
+      expect(api.setChainContexts.mock.calls[0]).toEqual([
+        [],
+        ["mainnet", "gnosis"],
+      ]);
+      expect(api.setChainContexts).toHaveBeenCalledWith([ready], ["mainnet"]);
+      rejectDiscovery(Error("Missing order registry for network 1"));
+      await expect(running).rejects.toThrow("exit 1");
     }
   );
 });
