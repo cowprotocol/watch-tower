@@ -1,6 +1,6 @@
 import type { Order } from "@cowprotocol/contracts";
 import type { PollResultErrors } from "@cowprotocol/sdk-composable";
-import { constants } from "ethers";
+import { BigNumber, constants } from "ethers";
 import type { ChainContext } from "../../services";
 import {
   type ConditionalOrder,
@@ -54,11 +54,14 @@ export async function trackOrder(
 
     if (
       !progress.invalidated &&
-      progress.filled.lt(previous.terms.buyAmount) &&
+      BigNumber.from(previous.terms.buyAmount)
+        .sub(progress.filled)
+        .mul(previous.terms.sellAmount)
+        .gte(previous.terms.buyAmount) &&
       blockTimestamp < previous.validTo
     ) {
       // The trade confirms submission. The rest can still fill under the same ID, so we no longer need the signature.
-      recordOutcome(state, previous, AttemptState.Accepted);
+      recordOutcome(state, previous, AttemptState.Accepted, poll.metricLabels);
       return retry(`Tracking partially filled Aave order ${previous.uid}`);
     }
     delete state.attempt;
@@ -66,12 +69,17 @@ export async function trackOrder(
     return retry(`Aave order ${previous.uid} closed. Check the config again.`);
   }
 
-  const result = await checkOrderbook(poll, previous);
+  const result =
+    previous.state === AttemptState.Accepted
+      ? undefined
+      : await checkOrderbook(poll, previous);
   // After expiry we check Settlement for trades even if the Orderbook never confirmed submission.
   const tracked = state.attempt;
   if (
     tracked.state !== AttemptState.Accepted &&
-    blockTimestamp <= tracked.validTo
+    result &&
+    (blockTimestamp < tracked.validTo ||
+      (state.retryAfter ?? 0) > blockTimestamp)
   )
     return result;
   const evidence = progress ?? (await readRepaymentFill(poll, tracked));
@@ -93,9 +101,9 @@ export async function trackOrder(
     );
   }
 
-  const inputs = await poll.readInputs();
   // The borrower's health factor can fall below the trigger again before the order expires.
-  if (blockTimestamp <= tracked.validTo) {
+  if (blockTimestamp < tracked.validTo) {
+    const inputs = await poll.readInputs();
     if (!inputs.needsProtection || !inputs.limits)
       return retry(
         "The accepted order cannot execute with the current position, trigger or permissions."
@@ -107,6 +115,10 @@ export async function trackOrder(
     return retry(`Tracking accepted Aave order ${tracked.uid}`);
   }
 
+  const inputs =
+    tracked.state === AttemptState.Accepted
+      ? await poll.readInputs().catch(() => undefined)
+      : undefined;
   recordExpiry(poll, state, tracked, inputs);
   delete state.attempt;
   return retry("Previous Aave order expired. Check the config again.");
@@ -150,6 +162,7 @@ function checkOrderbook(poll: TrackingContext, attempt: AaveOrderAttempt) {
     if (rule.tx !== registrationTx) return false;
     const inputs = await poll.readInputs();
     if (
+      !inputs.limits ||
       !inputs.needsProtection ||
       !savedTermsFit(inputs, attempt) ||
       !matchesSavedOrder(owner, attempt, payload, inputs, poll.computeUid)
@@ -167,7 +180,15 @@ function checkOrderbook(poll: TrackingContext, attempt: AaveOrderAttempt) {
         payload.signature,
         blockNumber,
         poll.deadline
-      )) && rule.tx === registrationTx
+      )) &&
+      rule.tx === registrationTx &&
+      !hasLiveOrder(
+        context.registry.ownerOrders.values(),
+        rule,
+        inputs.limits.borrower,
+        inputs.config.market,
+        poll.blockTimestamp
+      )
     );
   });
 }
@@ -177,12 +198,12 @@ function recordExpiry(
   { context, owner, blockNumber }: TrackingContext,
   state: AaveRuleState,
   tracked: AaveOrderAttempt,
-  inputs: AaveQuoteInputs
+  inputs: AaveQuoteInputs | undefined
 ) {
   const { terms, uid } = tracked;
   if (
     tracked.state !== AttemptState.Accepted ||
-    !inputs.needsProtection ||
+    !inputs?.needsProtection ||
     terms.position.market !== inputs.config.market ||
     terms.sellToken !== inputs.config.collateralToken ||
     terms.buyToken !== inputs.config.debtToken
@@ -207,4 +228,33 @@ function recordExpiry(
       .labels(String(context.chainId))
       .setToCurrentTime();
   state.previousMiss = uid;
+}
+
+/** Returns true if another unexpired order for this borrower has a matching original or current market, or its current market is unknown. */
+export function hasLiveOrder(
+  groups: Iterable<Set<ConditionalOrder>>,
+  current: ConditionalOrder,
+  borrower: string,
+  market: string,
+  blockTimestamp: number
+) {
+  for (const orders of groups) {
+    for (const order of orders) {
+      const state = order.aave;
+      const attempt = state?.attempt;
+      if (order === current || !attempt || attempt.validTo <= blockTimestamp)
+        continue;
+
+      const origin = attempt.terms.position;
+      if (origin.borrower.toLowerCase() !== borrower.toLowerCase()) continue;
+      // If the current market is unknown, any new repayment for this borrower could compete with the unexpired order.
+      if (
+        !state.currentMarket ||
+        origin.market.toLowerCase() === market.toLowerCase() ||
+        state.currentMarket.toLowerCase() === market.toLowerCase()
+      )
+        return true;
+    }
+  }
+  return false;
 }

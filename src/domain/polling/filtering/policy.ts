@@ -24,6 +24,8 @@ export interface FilterParams {
   conditionalOrderId: string;
   transaction: string;
   owner: string;
+  /** The CLI explicitly selected this handler's owner. Order and transaction rules still apply. */
+  ownerSelected?: boolean;
   conditionalOrderParams: ConditionalOrderParams;
 }
 
@@ -54,6 +56,7 @@ export class FilterPolicy {
     conditionalOrderId: programmaticOrderId,
     transaction,
     owner,
+    ownerSelected,
     conditionalOrderParams,
   }: FilterParams): FilterAction {
     if (!this.config) {
@@ -70,6 +73,7 @@ export class FilterPolicy {
     const action =
       programmaticOrderIds.get(programmaticOrderId) ||
       transactions.get(transaction) ||
+      (ownerSelected && FilterAction.ACCEPT) ||
       owners.get(owner.toLowerCase()) ||
       handlers.get(conditionalOrderParams.handler);
 
