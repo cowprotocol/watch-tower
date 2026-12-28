@@ -1,10 +1,17 @@
-import { providers } from "ethers";
+import { AaveRegistration } from "../domain/aave/registration";
+import { setGlobalAdapter } from "@cowprotocol/cow-sdk";
+import { EthersV5Adapter } from "@cowprotocol/sdk-ethers-v5-adapter";
+import { constants, providers, utils } from "ethers";
+import { ComposableCoW__factory } from "../types";
+import { initLogging } from "../utils";
 import {
+  ChainContext,
   ChainSync,
   RPC_TIMEOUT_MS,
   WARM_UP_RPC_TIMEOUT_MS,
   getEventPollingRange,
   isReorg,
+  pollContractForEvents,
   watchdogSyncState,
 } from "./chain";
 
@@ -12,7 +19,8 @@ const block = (
   number: number,
   hash: string,
   parentHash = ""
-): providers.Block => ({ number, hash, parentHash } as providers.Block);
+): providers.Block =>
+  ({ number, hash, parentHash, timestamp: number } as providers.Block);
 
 describe("isReorg", () => {
   const provider = {
@@ -114,4 +122,98 @@ describe("warm-up RPC bounds", () => {
     // behind a watchdog and has to fail fast instead.
     expect(WARM_UP_RPC_TIMEOUT_MS).toBeGreaterThan(RPC_TIMEOUT_MS);
   });
+});
+
+const owner = "0x1234567890abcdef1234567890abcdef12345678";
+const abi = ComposableCoW__factory.createInterface();
+/** Builds a `ConditionalOrderCreated` log for the given block and Protector. */
+function registration(blockNumber: number, protector = owner) {
+  return {
+    ...abi.encodeEventLog("ConditionalOrderCreated", [
+      protector,
+      [constants.AddressZero, constants.HashZero, "0x"],
+    ]),
+    address: constants.AddressZero,
+    blockNumber,
+    transactionHash: constants.HashZero,
+  } as providers.Log;
+}
+
+it("filters decoded owners regardless of address case", async () => {
+  const provider = new providers.StaticJsonRpcProvider();
+  const selected = registration(100);
+  jest
+    .spyOn(provider, "getLogs")
+    .mockResolvedValue([selected, registration(100, constants.AddressZero)]);
+  const logger = { error: jest.fn() };
+  const context = { provider, chainId: 1, addresses: [owner] };
+  expect(await pollContractForEvents(100, 100, context, logger)).toEqual([
+    selected,
+  ]);
+  expect(logger.error).not.toHaveBeenCalled();
+});
+
+it("checks owners after backfilling blocks 99 and 100 and replacing block 100", async () => {
+  initLogging({ logLevel: "ERROR" });
+  jest.useFakeTimers({ doNotFake: ["performance", "setImmediate"] });
+  try {
+    const provider = new providers.StaticJsonRpcProvider();
+    setGlobalAdapter(new EthersV5Adapter({ provider }));
+    const on = jest.spyOn(provider, "on").mockReturnThis();
+    const getBlock = jest
+      .spyOn(provider, "getBlock")
+      .mockImplementation(async (tag) =>
+        block(tag === "latest" ? 100 : Number(tag), "old")
+      );
+    const logs = jest
+      .spyOn(provider, "getLogs")
+      .mockResolvedValue([registration(100), registration(99)]);
+    // Without receipts, Watchtower saves block numbers without adding orders.
+    const receipt = jest.fn().mockResolvedValue(null);
+    provider.getTransactionReceipt = receipt;
+    const checkpoints: number[] = [];
+    const registry = {
+      ownerOrders: new Map(),
+      network: "1",
+      lastProcessedBlock: block(98, "old"),
+      write: async () => {
+        checkpoints.push(registry.lastProcessedBlock.number);
+      },
+    };
+    const context = Object.assign(Object.create(ChainContext.prototype), {
+      provider,
+      registry,
+      chainId: 1,
+      pageSize: 2,
+      processEveryNumBlocks: 101,
+      addresses: [owner],
+      contract: { address: constants.AddressZero },
+      orderHandler: {
+        address: constants.AddressZero,
+        registration: AaveRegistration,
+      },
+    });
+    // warmUp keeps running after startup. The test only needs the block listener to be ready.
+    void context.warmUp();
+    await new Promise((resolve) => setImmediate(resolve));
+    // Block 100 contains an event and ends the page, so Watchtower saves it twice.
+    expect(checkpoints).toEqual([99, 100, 100]);
+
+    // Both owners registered in the replacement block. Only the owner selected by `--only-owner` should appear in the registry.
+    getBlock.mockResolvedValue(block(100, "new"));
+    logs.mockResolvedValue([
+      registration(100),
+      registration(100, constants.AddressZero),
+    ]);
+    receipt.mockClear().mockResolvedValue({} as providers.TransactionReceipt);
+    const [event, notify] = on.mock.calls[0];
+    expect(event).toBe("block");
+    notify(100);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(receipt).toHaveBeenCalledTimes(1);
+    expect([...registry.ownerOrders.keys()]).toEqual([utils.getAddress(owner)]);
+    expect(registry.lastProcessedBlock.hash).toBe("new");
+  } finally {
+    jest.useRealTimers();
+  }
 });

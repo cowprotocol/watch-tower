@@ -178,7 +178,8 @@ export async function checkForAndPlaceOrder(
   blockNumberOverride?: number,
   blockTimestampOverride?: number
 ) {
-  const { chainId, registry, filterPolicy } = context;
+  const { chainId, registry, filterPolicy, addresses } = context;
+  const isSelected = policy.selectedOwners(addresses);
   const { ownerOrders, numOrders, numOwners } = registry;
 
   // During startup, use the latest block to check orders registered in earlier blocks.
@@ -261,6 +262,10 @@ export async function checkForAndPlaceOrder(
           transaction: conditionalOrder.tx,
           owner,
           conditionalOrderParams: conditionalOrder.params,
+          ownerSelected: Boolean(
+            addresses &&
+              handlerFor(context, conditionalOrder.params.handler)?.registration
+          ),
         });
 
         switch (filterResult) {
@@ -374,6 +379,8 @@ export async function checkForAndPlaceOrder(
   }
 
   for (const [owner, orders] of ownerOrders) {
+    // A previous run may have saved orders for owners outside the current `--only-owner` list.
+    if (!isSelected(owner)) continue;
     const canRunTogether =
       concurrency > 1 &&
       Array.from(orders).every(

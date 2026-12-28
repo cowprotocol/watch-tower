@@ -33,13 +33,14 @@ enum RegistrationResult {
   Refreshed,
 }
 
-/** Saves conditional orders added or updated by this event. */
+/** Applies a registration or Merkle root update and saves any changes to the registry. */
 export async function processNewOrderEvent(
   context: ChainContext,
   event: providers.Log
 ) {
   const { chainId, registry } = context;
 
+  /** Counts new orders and waits for the registry write before the event timer stops. */
   const action = async () => {
     const { transactionHash: tx, blockNumber } = event;
 
@@ -73,7 +74,11 @@ export async function processNewOrderEvent(
     durationMetric: metrics.addContractsRunDurationSeconds,
     totalRunsMetric: metrics.addContractRunsTotal,
     errorHandler: handleExecutionError,
-    errorMetric: metrics.addContractsErrorsTotal,
+    // Only the error counter needs the function name as well as the chain ID.
+    errorMetric: metrics.addContractsErrorsTotal.labels(
+      String(chainId),
+      "processNewOrderEvent"
+    ),
   });
 }
 
@@ -186,21 +191,6 @@ async function addOrder(
   const conditionalOrderParams = toConditionalOrderParams(params);
   const conditionalOrderId = ConditionalOrder.leafToId(params);
 
-  // DROP rejects the registration. SKIP lets Watchtower save the order without polling it.
-  if (filterPolicy) {
-    const filterResult = filterPolicy.preFilter({
-      conditionalOrderId,
-      transaction: tx,
-      owner,
-      conditionalOrderParams,
-    });
-
-    if (filterResult === policy.FilterAction.DROP) {
-      log.info("Not adding the conditional order. Reason: AcceptPolicy: DROP");
-      return RegistrationResult.Skipped;
-    }
-  }
-
   const registration = handlerFor(context, handler)?.registration;
   if (
     registration &&
@@ -210,13 +200,7 @@ async function addOrder(
   }
 
   let conditionalOrders = ownerOrders.get(owner);
-  if (!conditionalOrders) {
-    conditionalOrders = new Set();
-    ownerOrders.set(owner, conditionalOrders);
-    metrics.activeOwnersTotal.labels(network).inc();
-  }
-
-  for (const stored of conditionalOrders) {
+  for (const stored of conditionalOrders ?? []) {
     if (!getAreConditionalOrderParamsEqual(stored.params, params)) continue;
     if (!registration) return RegistrationResult.Skipped;
 
@@ -237,11 +221,30 @@ async function addOrder(
         if (block.hash === last.blockHash) return RegistrationResult.Skipped;
       }
     }
+    // Even a filtered edit supersedes the old settings. Polling applies the policy to the new tx.
     registration.refresh(stored, tx);
     stored.registrationLog = { blockNumber, blockHash, logIndex };
     return RegistrationResult.Refreshed;
   }
 
+  const action = filterPolicy?.preFilter({
+    conditionalOrderId,
+    transaction: tx,
+    owner,
+    conditionalOrderParams,
+    ownerSelected: Boolean(
+      registration &&
+        context.addresses &&
+        policy.selectedOwners(context.addresses)(owner)
+    ),
+  });
+  if (action === policy.FilterAction.DROP) return RegistrationResult.Skipped;
+
+  if (!conditionalOrders) {
+    conditionalOrders = new Set();
+    ownerOrders.set(owner, conditionalOrders);
+    metrics.activeOwnersTotal.labels(network).inc();
+  }
   log.info(`Adding conditional order for ${owner}`, {
     conditionalOrderId,
     tx,
