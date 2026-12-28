@@ -333,28 +333,17 @@ export class ChainContext {
           log.debug(`Found ${events.length} events`);
         }
 
-        // Apply all registrations in a block before polling its orders.
-        const eventsByBlock = events.reduce<Record<number, providers.Log[]>>(
-          (acc, event) => {
-            const events = acc[event.blockNumber];
-            if (events) {
-              events.push(event);
-            } else {
-              acc[event.blockNumber] = [event];
-            }
-
-            return acc;
-          },
-          {}
-        );
-
-        // The keys are strings. Sorting them as numbers puts block 99 before block 100.
-        const blockNumbers = Object.keys(eventsByBlock).map(Number);
-        for (const blockNumber of blockNumbers.sort((a, b) => a - b)) {
+        const eventsByBlock = new Map<number, providers.Log[]>();
+        for (const event of events) {
+          const group = eventsByBlock.get(event.blockNumber);
+          if (group) group.push(event);
+          else eventsByBlock.set(event.blockNumber, [event]);
+        }
+        for (const [blockNumber, blockEvents] of eventsByBlock) {
           const polled = await processBlockAndPersist({
             context: this,
             blockNumber,
-            events: eventsByBlock[blockNumber],
+            events: blockEvents,
             currentBlock,
             log,
             provider,
@@ -745,6 +734,8 @@ export async function pollContractForEvents(
     topics: [topic],
   });
 
+  // Both startup and live catch-up can receive several blocks in one response.
+  logs.sort((a, b) => a.blockNumber - b.blockNumber);
   const isSelected = policy.selectedOwners(addresses);
   return logs.filter((event) => {
     try {

@@ -20,10 +20,12 @@ type ReservePair = {
   debtToken: string;
 };
 
-/** Value every active reserve once. Only selected reserves need Hub reads. */
+/** Value each active reserve once and reuse its Hub reads across pairs. */
 type ReserveValue = {
   adjustedCollateral: bigint;
   debt: bigint;
+  zeroRiskValue?: bigint;
+  inactiveDebt?: boolean;
   reserve?: Awaited<ReturnType<AaveV4Spoke["getReserve"]>>;
   liquidity?: Promise<BigNumber>;
   rounding?: Promise<BigNumber>;
@@ -75,6 +77,12 @@ async function pairLimits(
       otherAdjustedCollateral:
         totals.adjustedCollateral - supply.adjustedCollateral,
       otherDebt: totals.debt - loan.debt,
+      ...(totals.inactiveDebt && {
+        zeroRiskCover: {
+          other: (totals.zeroRiskValue ?? 0n) - (supply.zeroRiskValue ?? 0n),
+          selected: collateral.collateralRisk === 0,
+        },
+      }),
     },
   };
 }
@@ -137,11 +145,18 @@ async function reserveValue(
       spoke.getDynamicReserveConfig(id, reserve.dynamicConfigKey, at),
     ]);
     const suppliedValue = (supplied.toBigInt() * price) / unit;
+    if (collateralFactor > 0 && reserve.collateralRisk === 0)
+      value.zeroRiskValue = suppliedValue;
     value.adjustedCollateral = (suppliedValue * BigInt(collateralFactor)) / BPS;
   }
   if (includeDebt) {
     checkDeadline(deadline);
-    const owing = await spoke.getUserTotalDebt(id, borrower, at);
+    const hub = AaveV4Hub__factory.connect(reserve.hub, spoke.provider);
+    const [owing, config] = await Promise.all([
+      spoke.getUserTotalDebt(id, borrower, at),
+      hub.getSpokeConfig(reserve.assetId, spoke.address, at),
+    ]);
+    value.inactiveDebt = !config.active && !owing.isZero();
     value.debt = ceilDiv(owing.toBigInt() * price, unit);
   }
   return value;
@@ -168,10 +183,22 @@ export async function readV4Portfolio(
   const values = await reserveBatches(ids, deadline, (id) =>
     reserveValue(spoke, oracle, borrower, id, blockTag, deadline)
   );
-  const totals = { adjustedCollateral: 0n, debt: 0n };
+  const totals = {
+    adjustedCollateral: 0n,
+    debt: 0n,
+    zeroRiskValue: 0n,
+    inactiveDebt: false,
+  };
   for (const value of values) {
     totals.adjustedCollateral += value.adjustedCollateral;
     totals.debt += value.debt;
+    totals.zeroRiskValue += value.zeroRiskValue ?? 0n;
+    if (value.inactiveDebt) totals.inactiveDebt = true;
+  }
+  if (totals.inactiveDebt) {
+    checkDeadline(deadline);
+    if (!(await spoke.getUserLastRiskPremium(borrower, at)).isZero())
+      throw new AaveInputError(AaveInputIssue.InactiveDebtSpoke);
   }
 
   return (pair: ReservePair) =>

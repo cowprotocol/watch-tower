@@ -48,6 +48,7 @@ it("saves the signed order before POST and repeats its exact payload only after 
   f.sendOrder.mockRejectedValueOnce(Error("lost response"));
   await f.submit();
   expect(saved).toHaveBeenCalledWith(f.attempt);
+  expect(f.write).toHaveBeenCalledWith({ sync: true });
   expect(f.write.mock.invocationCallOrder[0]).toBeLessThan(
     f.sendOrder.mock.invocationCallOrder[0]
   );
@@ -133,6 +134,10 @@ it.each([
     const f = fixture();
     f.sendOrder.mockRejectedValueOnce(apiError(status, type));
     expect(await f.submit()).toMatchObject(at(now + 30));
+    expect(f.write).toHaveBeenLastCalledWith({ sync: true });
+    f.rule.tx = "edited";
+    expect(await f.submit()).toMatchObject(at(now + 30));
+    expect(f.sendOrder).toHaveBeenCalledTimes(1);
     expect(f.rule.aave?.attempt).toBeUndefined();
   }
 );
@@ -189,6 +194,8 @@ it("honors Retry-After on POST and lookup, even as expiry approaches", async () 
   f.getOrder.mockRejectedValueOnce(apiError(429, undefined, "200"));
   expect(await f.submit()).toMatchObject(at(now + 70));
   expect(await f.poll(now + 70)).toMatchObject(at(validTo + 30));
+  expect(await f.poll(now + 71)).toMatchObject(at(validTo + 30));
+  expect(f.getOrder).toHaveBeenCalledTimes(1);
   expect(f.rule.aave?.attempt?.payload).toBe(f.attempt.payload);
   expect(f.sendOrder).toHaveBeenCalledTimes(1);
 });

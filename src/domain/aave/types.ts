@@ -62,6 +62,8 @@ export type AaveOrderAttempt =
 export type AaveRuleState = {
   /** The market address from the last position read for the current registration. */
   currentMarket?: string;
+  /** Earliest time to contact the Orderbook again after a rejection or rate limit. */
+  retryAfter?: number;
   attempt?: AaveOrderAttempt;
   /** ID of the last accepted order that expired unfilled while the borrower still needed protection. */
   previousMiss?: string;

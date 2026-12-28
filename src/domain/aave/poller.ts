@@ -15,7 +15,7 @@ import { aaveErrorReason } from "./outcome";
 import { prepareAaveOrder } from "./preview";
 import { quoteAaveProtection } from "./quote";
 import { AAVE_REQUEST_TIMEOUT_MS, aaveRequestTimeout } from "./request";
-import { trackOrder, type TrackingContext } from "./tracking";
+import { hasLiveOrder, trackOrder, type TrackingContext } from "./tracking";
 import { AaveRegistration } from "./registration";
 import { validSignature } from "./savedOrder";
 import { AaveVersion, AttemptState } from "./types";
@@ -31,10 +31,17 @@ export async function pollAaveProtection(
   poll: HandlerPoll
 ): Promise<PollResultErrors> {
   const { context, owner, rule, blockNumber, blockTimestamp, deadline } = poll;
-  if (!AaveRegistration.isValid(context, owner, rule))
+  if (!AaveRegistration.isValid(context, owner, rule)) {
+    const validTo = rule.aave?.attempt?.validTo;
+    if (validTo !== undefined && blockTimestamp < validTo)
+      return retryAt(
+        validTo,
+        "Waiting for the outstanding Aave order to expire"
+      );
     return stop(
       "Invalid Aave registration. Check the Protector, emitter and rule parameters."
     );
+  }
   if (running.has(rule)) return retry("Aave poll already in progress");
 
   running.add(rule);
@@ -70,9 +77,7 @@ export async function pollAaveProtection(
 
       // If the borrower changed the registration during the read, the returned market may already be out of date.
       if (!context.dryRun && rule.aave?.attempt && rule.tx === registration) {
-        if (inputs.config.market === constants.AddressZero)
-          delete rule.aave.currentMarket;
-        else rule.aave.currentMarket = inputs.config.market;
+        rule.aave.currentMarket = inputs.config.market;
       }
       return inputs;
     }
@@ -80,9 +85,16 @@ export async function pollAaveProtection(
     // Tracking a saved order can resend it. Dry runs skip tracking and only preview a new repayment.
     const tracked = !context.dryRun && rule.aave?.attempt;
     const current = { ...poll, readInputs };
-    return tracked
-      ? await trackOrder(current)
-      : await quoteAndSubmit(current, protector);
+    if (!tracked) return await quoteAndSubmit(current, protector);
+    const result = await trackOrder(current);
+    if (
+      !snapshot &&
+      rule.aave?.attempt &&
+      !rule.aave.currentMarket &&
+      blockTimestamp < tracked.validTo
+    )
+      await readInputs().catch(() => undefined);
+    return result;
   } catch (error) {
     const cooldown = retryAfterEpoch(
       error,
@@ -129,7 +141,8 @@ async function quoteAndSubmit(
     owner,
     blockTimestamp + AAVE_ORDER_VALIDITY_SECONDS,
     inputs,
-    aaveRequestTimeout(deadline)
+    aaveRequestTimeout(deadline),
+    blockTimestamp
   );
   if (!quote.ok) return retry(quote.reason);
 
@@ -227,33 +240,4 @@ async function quoteAndSubmit(
       buyAmount: payload.buyAmount,
     },
   });
-}
-
-/** Returns true if another unexpired order for this borrower has a matching original or current market, or its current market is unknown. */
-function hasLiveOrder(
-  groups: Iterable<Set<ConditionalOrder>>,
-  current: ConditionalOrder,
-  borrower: string,
-  market: string,
-  blockTimestamp: number
-) {
-  for (const orders of groups) {
-    for (const order of orders) {
-      const state = order.aave;
-      const attempt = state?.attempt;
-      if (order === current || !attempt || attempt.validTo < blockTimestamp)
-        continue;
-
-      const origin = attempt.terms.position;
-      if (origin.borrower.toLowerCase() !== borrower.toLowerCase()) continue;
-      // If the current market is unknown, any new repayment for this borrower could compete with the unexpired order.
-      if (
-        !state.currentMarket ||
-        origin.market.toLowerCase() === market.toLowerCase() ||
-        state.currentMarket.toLowerCase() === market.toLowerCase()
-      )
-        return true;
-    }
-  }
-  return false;
 }

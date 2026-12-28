@@ -94,6 +94,25 @@ it("stops tracking a partially filled BUY at expiry without counting a miss", as
   expect(f.rule.aave?.previousMiss).toBeUndefined();
 });
 
+it("releases a partial BUY when its remaining sell allowance rounds to zero", async () => {
+  const f = fixture();
+  f.attempt.terms.partial = true;
+  f.call.mockResolvedValueOnce(filled(18)).mockResolvedValueOnce(filled(19));
+  await f.poll(100, validTo - 2);
+  expect(f.rule.aave?.attempt?.uid).toBe(uid);
+  await f.poll(101, validTo - 1);
+  expect(f.rule.aave?.attempt).toBeUndefined();
+  expect(f.rule.aave?.previousMiss).toBeUndefined();
+});
+
+it("closes an expired accepted order even if the position cannot be read", async () => {
+  const f = fixture();
+  f.readInputs.mockRejectedValue(Error("RPC unavailable"));
+  await f.poll(100, validTo);
+  expect(f.rule.aave?.attempt).toBeUndefined();
+  expect(f.rule.aave?.previousMiss).toBeUndefined();
+});
+
 it("leaves the first unchecked block alone if the current block is behind it", async () => {
   const f = fixture();
   const result = await f.poll(99, validTo + 60);
