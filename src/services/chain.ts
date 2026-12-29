@@ -251,6 +251,7 @@ export class ChainContext {
         }
       );
     let lastPolledBlock: number | undefined;
+    let handlerDue = false;
     let { lastProcessedBlock } = this.registry;
     const { pageSize } = this;
 
@@ -271,52 +272,37 @@ export class ChainContext {
       () => provider.getBlock("latest"),
       "getBlock latest"
     );
+    if (
+      this.orderHandler?.poll &&
+      lastProcessedBlock &&
+      currentBlock.number >= lastProcessedBlock.number
+    ) {
+      const { number, hash } = lastProcessedBlock;
+      const canonical =
+        number === currentBlock.number
+          ? currentBlock
+          : await rpc(() => provider.getBlock(number), "check Aave checkpoint");
+      if (canonical.hash !== hash) {
+        await AaveRegistration.reconcile(this, currentBlock);
+        fromBlock = Math.min(fromBlock, currentBlock.number);
+      }
+    }
     metrics.blockHeightLatest
       .labels(chainId.toString())
       .set(currentBlock.number);
 
     let printSyncInfo = true; // Print sync info only once
-    let toBlock: "latest" | number = 0;
     do {
-      do {
-        toBlock = !pageSize ? "latest" : fromBlock + (pageSize - 1);
-        if (typeof toBlock === "number" && toBlock > currentBlock.number) {
-          // refresh the current block
-          currentBlock = await rpc(
-            () => provider.getBlock("latest"),
-            "getBlock latest"
-          );
-          metrics.blockHeightLatest
-            .labels(chainId.toString())
-            .set(currentBlock.number);
-          toBlock =
-            toBlock > currentBlock.number ? currentBlock.number : toBlock;
+      while (fromBlock <= currentBlock.number) {
+        const toBlock =
+          pageSize > 0
+            ? Math.min(fromBlock + pageSize - 1, currentBlock.number)
+            : currentBlock.number;
 
-          // This happens when the watch-tower has restarted and the last processed block is
-          // the current block. Therefore the `fromBlock` is the current block + 1, which is
-          // greater than the current block number. In this case, we are in sync.
-          if (fromBlock > currentBlock.number) {
-            this.sync = ChainSync.IN_SYNC;
-            break;
-          }
-
-          log.debug(
-            `Reaching tip of chain, current block number: ${currentBlock.number}`
-          );
-        }
-
-        if (printSyncInfo && typeof toBlock === "number") {
+        if (printSyncInfo) {
           printSyncInfo = false;
           log.info(
-            `🔄 Start sync with from block ${fromBlock} to ${toBlock}. Pending ${
-              toBlock - fromBlock
-            } blocks (~${Math.ceil(
-              (toBlock - fromBlock) / pageSize
-            )} pages, processing every ${
-              processEveryNumBlocks > 1
-                ? processEveryNumBlocks + " blocks"
-                : "block"
-            })`
+            `🔄 Start sync at block ${fromBlock}, tip ${currentBlock.number}, processing every ${processEveryNumBlocks} block(s)`
           );
         }
 
@@ -348,7 +334,7 @@ export class ChainContext {
             log,
             provider,
           });
-          // Replay polls at the current tip. A later registration can make another poll necessary.
+          handlerDue ||= polled;
           lastPolledBlock = polled ? currentBlock.number : undefined;
         }
 
@@ -362,11 +348,8 @@ export class ChainContext {
           log,
         });
 
-        // only possible string value for toBlock is 'latest'
-        if (typeof toBlock === "number") {
-          fromBlock = toBlock + 1;
-        }
-      } while (toBlock !== "latest" && toBlock !== currentBlock.number);
+        fromBlock = toBlock + 1;
+      }
 
       // It may have taken some time to process the blocks, so refresh the current block number
       // and check if we are in sync
@@ -378,29 +361,26 @@ export class ChainContext {
         .labels(chainId.toString())
         .set(currentBlock.number);
 
-      // If we are in sync, let it be known
-      const lastProcessedBlockNumber = lastProcessedBlock?.number || 0;
-      if (currentBlock.number === lastProcessedBlockNumber) {
-        this.sync = ChainSync.IN_SYNC;
-      } else {
-        // Otherwise, we need to keep processing blocks
-        fromBlock = lastProcessedBlockNumber + 1;
+      if (
+        lastProcessedBlock &&
+        currentBlock.number < lastProcessedBlock.number
+      ) {
+        throw new Error(
+          `RPC tip ${currentBlock.number} is behind the saved checkpoint ${lastProcessedBlock.number}`
+        );
       }
-    } while (this.sync === ChainSync.SYNCING);
+    } while (fromBlock <= currentBlock.number);
 
-    metrics.syncStatus.labels(chainId.toString()).set(1);
-    log.info(
-      `☀️ ${
-        oneShot ? "Chain watcher is in sync" : "Chain watcher is warmed up"
-      }`
-    );
-    log.debug(`Last processed block: ${JSON.stringify(lastProcessedBlock)}`);
-
-    // On chains with Aave enabled, poll once before exiting even if no new orders were registered. A borrower's health factor may have fallen.
-    if (oneShot) {
-      if (this.orderHandler?.poll && lastPolledBlock !== currentBlock.number) {
+    // Apply every registration through the tip before polling Aave.
+    if (this.orderHandler?.poll) {
+      const ordinaryDue = oneShot && lastPolledBlock !== currentBlock.number;
+      if (handlerDue || ordinaryDue) {
+        const scope = ordinaryDue ? undefined : "handler";
+        const deadline = oneShot
+          ? undefined
+          : handlerPollDeadline(this.watchdogTimeout, currentBlock.timestamp);
         try {
-          await checkForAndPlaceOrder(this, currentBlock);
+          await checkForAndPlaceOrder(this, currentBlock, deadline, scope);
         } catch (error) {
           if (!(error instanceof OrderPollError)) throw error;
           log.error(
@@ -409,8 +389,18 @@ export class ChainContext {
           );
         }
       }
-      return;
     }
+
+    this.sync = ChainSync.IN_SYNC;
+    metrics.syncStatus.labels(chainId.toString()).set(1);
+    log.info(
+      `☀️ ${
+        oneShot ? "Chain watcher is in sync" : "Chain watcher is warmed up"
+      }`
+    );
+    log.debug(`Last processed block: ${JSON.stringify(lastProcessedBlock)}`);
+
+    if (oneShot) return;
 
     return await this.subscribeToNewBlocks(currentBlock);
   }
@@ -457,7 +447,9 @@ export class ChainContext {
           const _blockTime = block.timestamp - lastBlockReceived.timestamp;
           metrics.blockProducingRate.labels(chainId.toString()).set(_blockTime);
           const [fromBlock, toBlock] = getEventPollingRange(
-            lastBlockReceived.number,
+            reorg && this.orderHandler?.poll
+              ? lastBlockReceived.number - 1
+              : lastBlockReceived.number,
             block.number
           );
 
@@ -467,6 +459,13 @@ export class ChainContext {
             metrics.reorgDepth
               .labels(chainId.toString())
               .set(Math.max(lastBlockReceived.number - block.number + 1, 1));
+            if (this.orderHandler?.poll)
+              await AaveRegistration.reconcile(
+                this,
+                block,
+                deadline,
+                lastBlockReceived
+              );
           }
 
           // Bound the RPC call here rather than inside `pollContractForEvents`
@@ -600,7 +599,7 @@ async function processBlockEvent(
   context: ChainContext,
   block: providers.Block,
   events: providers.Log[],
-  pollBlock: providers.Block = block,
+  replayTip?: providers.Block,
   deadline?: number
 ) {
   const { chainId, processEveryNumBlocks } = context;
@@ -622,7 +621,9 @@ async function processBlockEvent(
 
     if (block.number % processEveryNumBlocks !== 0) return false;
     try {
-      await checkForAndPlaceOrder(context, pollBlock, deadline);
+      const scope =
+        replayTip && context.orderHandler?.poll ? "ordinary" : undefined;
+      await checkForAndPlaceOrder(context, replayTip ?? block, deadline, scope);
     } catch (error) {
       if (!(error instanceof OrderPollError)) throw error;
       // Poll results were saved. A failed order can retry after this checkpoint.

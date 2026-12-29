@@ -42,7 +42,7 @@ export async function pollAaveProtection(
   poll: HandlerPoll
 ): Promise<PollResultErrors> {
   const { context, owner, rule, blockNumber, blockTimestamp, deadline } = poll;
-  if (!AaveRegistration.isValid(context, owner, rule)) {
+  if (rule.aave?.orphaned || !AaveRegistration.isValid(context, owner, rule)) {
     const validTo = rule.aave?.attempt?.validTo;
     if (validTo !== undefined && blockTimestamp < validTo)
       return retryAt(

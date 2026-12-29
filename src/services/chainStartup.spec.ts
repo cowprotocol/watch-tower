@@ -17,7 +17,7 @@ afterEach(() => jest.restoreAllMocks());
 
 const rpc = "https://example.invalid/v3/AbC123?token=XyZ";
 
-async function start(url = rpc) {
+async function start(url = rpc, pageSize = 2) {
   jest
     .spyOn(providers.JsonRpcProvider.prototype, "detectNetwork")
     .mockResolvedValue({ chainId: 1, name: "homestead" });
@@ -28,7 +28,7 @@ async function start(url = rpc) {
     {
       rpc: url,
       deploymentBlock: 99,
-      pageSize: 2,
+      pageSize,
       processEveryNumBlocks: 101,
       filterPolicy: { defaultAction: "ACCEPT" },
     } as ContextOptions,
@@ -97,4 +97,40 @@ it("replays block 99 before 100 even when the RPC returns logs in reverse order"
   expect(saved).toEqual([99, 100, 100]);
   expect(registry.numOrders).toBe(1);
   expect(provider.getTransactionReceipt).not.toHaveBeenCalled();
+});
+
+it("scans through a moving tip with unbounded pages and rejects a tip behind the checkpoint", async () => {
+  const context = await start(rpc, 0);
+  const { provider, registry } = context;
+  const block = (number: number) =>
+    ({
+      number,
+      hash: constants.HashZero,
+      timestamp: number,
+    } as providers.Block);
+  let latest = 99;
+  const getBlock = jest
+    .spyOn(provider, "getBlock")
+    .mockImplementation(async (tag) =>
+      block(tag === "latest" ? latest : Number(tag))
+    );
+  const logs = jest.spyOn(provider, "getLogs").mockImplementation(async () => {
+    latest = 100;
+    return [];
+  });
+  jest.spyOn(registry, "write").mockResolvedValue();
+  await context.warmUp(true);
+  expect(
+    logs.mock.calls.map(([range]) => [range.fromBlock, range.toBlock])
+  ).toEqual([
+    [99, 99],
+    [100, 100],
+  ]);
+  expect(registry.lastProcessedBlock?.number).toBe(100);
+
+  getBlock.mockResolvedValue(block(99));
+  await expect(context.warmUp(true)).rejects.toThrow(
+    "behind the saved checkpoint"
+  );
+  expect(logs).toHaveBeenCalledTimes(2);
 });
