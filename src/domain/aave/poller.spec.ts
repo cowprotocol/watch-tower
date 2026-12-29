@@ -694,6 +694,18 @@ it("finds the original V4 reserves after a restart and reordering", async () => 
   expect(f.rule().aave?.attempt?.uid).toBe(uid);
 });
 
+it("replaces a pending order at expiry after a lost response", async () => {
+  const f = await fixture();
+  f.sendOrder.mockRejectedValueOnce(Error("connection closed"));
+  await f.poll();
+  f.getOrder.mockRejectedValue(apiError(404));
+  await f.poll(24);
+  expect(f.sendOrder).toHaveBeenCalledTimes(1);
+  await f.poll(25);
+  expect(f.sendOrder).toHaveBeenCalledTimes(2);
+  expect(f.rule().aave?.attempt?.validTo).toBe(now + 600);
+});
+
 it("resumes at the next pair after an unfilled expiry and restart", async () => {
   const f = await fixture();
   f.state.collaterals.push(alternate);
@@ -1055,10 +1067,15 @@ it.each([false, true])(
   }
 );
 
-it("does not repeat an ordinary poll after replaying a registration at the tip", async () => {
+it("replays ordinary orders but applies a dropped edit before polling Aave", async () => {
   const f = await fixture();
   await f.register(protector, address(10));
-  f.state.healthFactor = parseEther("1.15");
+  Object.assign(f.context, {
+    filterPolicy: new FilterPolicy({
+      defaultAction: "ACCEPT",
+      transactions: { [id("edit")]: "DROP" },
+    }),
+  });
   const ordinaryPoll = jest
     .spyOn(ordinary, "pollConditionalOrder")
     .mockResolvedValue({
@@ -1067,10 +1084,14 @@ it("does not repeat an ordinary poll after replaying a registration at the tip",
     });
   const { provider, registry } = f.context;
   const latest = { number: 100, timestamp: now, hash: id("block") };
-  registry.lastProcessedBlock = { ...latest, number: 99 };
-  jest
-    .spyOn(provider, "getBlock")
-    .mockResolvedValue(latest as ethers.providers.Block);
+  registry.lastProcessedBlock = { ...latest, number: 98 };
+  jest.spyOn(provider, "getBlock").mockImplementation(
+    async (tag) =>
+      ({
+        ...latest,
+        number: tag === "latest" ? 100 : Number(tag),
+      } as ethers.providers.Block)
+  );
   const log = cow.encodeEventLog("ConditionalOrderCreated", [
     protector,
     [handler, ethers.constants.HashZero, "0x"],
@@ -1080,6 +1101,12 @@ it("does not repeat an ordinary poll after replaying a registration at the tip",
       ...log,
       address: composableCow,
       transactionHash: id("registration"),
+      blockNumber: 99,
+    } as ethers.providers.Log,
+    {
+      ...log,
+      address: composableCow,
+      transactionHash: id("edit"),
       blockNumber: 100,
     } as ethers.providers.Log,
   ]);
@@ -1087,17 +1114,48 @@ it("does not repeat an ordinary poll after replaying a registration at the tip",
     .spyOn(provider, "getTransactionReceipt")
     .mockResolvedValue({ status: 1 } as ethers.providers.TransactionReceipt);
   await f.context.warmUp(true);
-  expect(ordinaryPoll).toHaveBeenCalledTimes(1);
+  expect(ordinaryPoll).toHaveBeenCalledTimes(2);
+  expect(f.sendOrder).not.toHaveBeenCalled();
+  expect(registry.numOrders).toBe(1);
 });
 
 it("polls once when Aave is enabled and the registry is already up to date", async () => {
   const f = await fixture();
-  const latest = { number: 100, timestamp: now, hash: id("block") };
+  const latest = { number: 101, timestamp: now, hash: id("block") };
+  await f.register(protector, handler, "edit");
   f.context.registry.lastProcessedBlock = latest;
-  jest
+  const head = jest
     .spyOn(f.context.provider, "getBlock")
     .mockResolvedValue(latest as ethers.providers.Block);
   await ChainContext.prototype.warmUp.call(f.context, true);
+  expect(f.sendOrder).toHaveBeenCalledTimes(1);
+
+  const uid = f.rule().aave?.attempt?.uid;
+  await f.restart();
+  const { provider } = f.context;
+  f.context.contract = ComposableCoW__factory.connect(composableCow, provider);
+  head.mockResolvedValue({
+    ...latest,
+    hash: id("replacement"),
+  } as ethers.providers.Block);
+  const event = cow.encodeEventLog("ConditionalOrderCreated", [
+    protector,
+    [handler, ethers.constants.HashZero, "0x"],
+  ]);
+  jest
+    .spyOn(provider, "getLogs")
+    .mockResolvedValueOnce([
+      {
+        ...event,
+        address: composableCow,
+        blockNumber: 100,
+        transactionHash: id("registration"),
+      } as ethers.providers.Log,
+    ])
+    .mockResolvedValue([]);
+  await f.context.warmUp(true);
+  expect(f.rule().tx).toBe(id("registration"));
+  expect(f.rule().aave?.attempt?.uid).toBe(uid);
   expect(f.sendOrder).toHaveBeenCalledTimes(1);
 });
 
@@ -1343,6 +1401,7 @@ it("resumes the interrupted owner once, then gives the deferred owner a turn", a
       getBlock.mockResolvedValue({
         number,
         timestamp,
+        parentHash: number === 101 ? tip.hash : id(String(number - 1)),
         hash: id(String(number)),
       } as ethers.providers.Block);
       notify(number);

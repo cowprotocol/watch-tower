@@ -36,7 +36,8 @@ export type TrackingContext = {
 
 /** Checks whether the saved repayment traded, retries it if eligible and returns when to poll again. */
 export async function trackOrder(
-  poll: TrackingContext
+  poll: TrackingContext,
+  requote?: () => Promise<PollResultErrors>
 ): Promise<PollResultErrors> {
   const { rule, blockTimestamp } = poll;
   const state = rule.aave;
@@ -125,6 +126,20 @@ export async function trackOrder(
   const currentInputs = rule.tx === registration ? inputs : undefined;
   recordExpiry(poll, state, tracked, currentInputs);
   delete state.attempt;
+  const { borrower, market } = tracked.terms.position;
+  if (
+    requote &&
+    tracked.state === AttemptState.Pending &&
+    registration === rule.tx &&
+    !hasLiveOrder(
+      poll.context.registry.ownerOrders.values(),
+      rule,
+      borrower,
+      market,
+      blockTimestamp
+    )
+  )
+    return requote();
   return retry("Previous Aave order expired. Check the config again.");
 }
 

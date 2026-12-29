@@ -216,7 +216,8 @@ function resumeAt<T>(items: Iterable<T>, match: (item: T) => boolean) {
 export async function checkForAndPlaceOrder(
   context: ChainContext,
   block: ethers.providers.Block,
-  deadline?: number
+  deadline?: number,
+  scope?: "ordinary" | "handler"
 ) {
   const { chainId, registry, filterPolicy, addresses } = context;
   const isSelected = policy.selectedOwners(addresses);
@@ -282,6 +283,8 @@ export async function checkForAndPlaceOrder(
     }
 
     for (const conditionalOrder of conditionalOrders) {
+      const handler = handlerFor(context, conditionalOrder.params.handler);
+      if (scope && scope !== (handler?.poll ? "handler" : "ordinary")) continue;
       const orderNumber = ++orderCounter;
 
       const log = getLogger({
@@ -298,7 +301,6 @@ export async function checkForAndPlaceOrder(
 
       const logOrderDetails = `Processing order ${orderNumber}/${numOrders} with ID ${conditionalOrder.id} from TX ${conditionalOrder.tx} with params:`;
 
-      const handler = handlerFor(context, conditionalOrder.params.handler);
       const hints = context.dryRun
         ? handler?.poll
           ? (handler.previewHints ??= new WeakMap())
@@ -472,6 +474,7 @@ export async function checkForAndPlaceOrder(
     }
   }
   if (group.length) await flush();
+  if (scope && orderCounter === 0 && pruned === 0) return;
 
   for (const [owner, conditionalOrders] of ownerOrders) {
     if (conditionalOrders.size === 0) {
