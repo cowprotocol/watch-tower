@@ -85,8 +85,9 @@ export async function pollAaveProtection(
     // Tracking a saved order can resend it. Dry runs skip tracking and only preview a new repayment.
     const tracked = !context.dryRun && rule.aave?.attempt;
     const current = { ...poll, readInputs };
-    if (!tracked) return await quoteAndSubmit(current, protector);
-    const result = await trackOrder(current);
+    const quote = () => quoteAndSubmit(current, protector);
+    if (!tracked) return await quote();
+    const result = await trackOrder(current, quote);
     if (
       !snapshot &&
       rule.aave?.attempt &&
