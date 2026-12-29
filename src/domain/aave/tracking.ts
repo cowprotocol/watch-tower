@@ -34,12 +34,14 @@ export type TrackingContext = {
 
 /** Checks whether the saved repayment traded, retries it if eligible and returns when to poll again. */
 export async function trackOrder(
-  poll: TrackingContext
+  poll: TrackingContext,
+  requote?: () => Promise<PollResultErrors>
 ): Promise<PollResultErrors> {
   const { rule, blockTimestamp } = poll;
   const state = rule.aave;
   if (!state?.attempt) return retry("The Aave attempt was cleared");
   const previous = state.attempt;
+  const registration = rule.tx;
 
   // A lost reply can hide a partial fill. We need the amount already bought before deciding whether to resend.
   const progress = previous.terms.partial
@@ -121,6 +123,20 @@ export async function trackOrder(
       : undefined;
   recordExpiry(poll, state, tracked, inputs);
   delete state.attempt;
+  const { borrower, market } = tracked.terms.position;
+  if (
+    requote &&
+    tracked.state === AttemptState.Pending &&
+    registration === rule.tx &&
+    !hasLiveOrder(
+      poll.context.registry.ownerOrders.values(),
+      rule,
+      borrower,
+      market,
+      blockTimestamp
+    )
+  )
+    return requote();
   return retry("Previous Aave order expired. Check the config again.");
 }
 
@@ -162,6 +178,7 @@ function checkOrderbook(poll: TrackingContext, attempt: AaveOrderAttempt) {
     if (rule.tx !== registrationTx) return false;
     const inputs = await poll.readInputs();
     if (
+      !inputs.limits ||
       !inputs.needsProtection ||
       !savedTermsFit(inputs, attempt) ||
       !matchesSavedOrder(owner, attempt, payload, inputs, poll.computeUid)
@@ -179,7 +196,15 @@ function checkOrderbook(poll: TrackingContext, attempt: AaveOrderAttempt) {
         payload.signature,
         blockNumber,
         poll.deadline
-      )) && rule.tx === registrationTx
+      )) &&
+      rule.tx === registrationTx &&
+      !hasLiveOrder(
+        context.registry.ownerOrders.values(),
+        rule,
+        inputs.limits.borrower,
+        inputs.config.market,
+        poll.blockTimestamp
+      )
     );
   });
 }
@@ -219,4 +244,33 @@ function recordExpiry(
       .labels(String(context.chainId))
       .setToCurrentTime();
   state.previousMiss = uid;
+}
+
+/** Returns true if another unexpired order for this borrower has a matching original or current market, or its current market is unknown. */
+export function hasLiveOrder(
+  groups: Iterable<Set<ConditionalOrder>>,
+  current: ConditionalOrder,
+  borrower: string,
+  market: string,
+  blockTimestamp: number
+) {
+  for (const orders of groups) {
+    for (const order of orders) {
+      const state = order.aave;
+      const attempt = state?.attempt;
+      if (order === current || !attempt || attempt.validTo <= blockTimestamp)
+        continue;
+
+      const origin = attempt.terms.position;
+      if (origin.borrower.toLowerCase() !== borrower.toLowerCase()) continue;
+      // If the current market is unknown, any new repayment for this borrower could compete with the unexpired order.
+      if (
+        !state.currentMarket ||
+        origin.market.toLowerCase() === market.toLowerCase() ||
+        state.currentMarket.toLowerCase() === market.toLowerCase()
+      )
+        return true;
+    }
+  }
+  return false;
 }

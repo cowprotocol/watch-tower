@@ -10,6 +10,8 @@ export type HandlerPoll = {
   rule: ConditionalOrder;
   blockNumber: number;
   blockTimestamp: number;
+  /** Absolute deadline in milliseconds. All handler polls share it on a live block. */
+  deadline: number;
   computeUid: (order: Order) => string;
   metricLabels: string[];
 };
@@ -28,6 +30,8 @@ export interface OrderHandler {
   poll?: (input: HandlerPoll) => Promise<PollResultErrors>;
   /** Maximum number of owners to poll together. Orders for one owner stay sequential. */
   concurrency?: number;
+  /** Start the next block at the first owner deferred when the deadline elapsed. */
+  resumeOwner?: string;
   /** Dry-run schedules that should never delay live orders. */
   previewHints?: WeakMap<ConditionalOrder, { tx: string; result: PollResult }>;
 }
