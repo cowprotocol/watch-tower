@@ -207,7 +207,8 @@ async function addOrder(
     // The same parameters can appear in a Merkle tree or a log from another contract. Validate the stored registration too.
     if (!registration.isValid(context, owner, stored)) continue;
     // Replaying the same transaction must leave the next poll time alone.
-    if (stored.tx === tx) return RegistrationResult.Skipped;
+    if (stored.tx === tx && !stored.aave?.orphaned)
+      return RegistrationResult.Skipped;
 
     const last = stored.registrationLog;
     if (last) {

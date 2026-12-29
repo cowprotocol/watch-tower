@@ -89,6 +89,12 @@ export class FilterPolicy {
     return this.config?.owners.get(owner.toLowerCase()) === FilterAction.ACCEPT;
   }
 
+  acceptedOwners() {
+    return Array.from(this.config?.owners.keys() ?? []).filter((owner) =>
+      this.explicitlyAcceptsOwner(owner)
+    );
+  }
+
   /** Maps each configured key to its FilterAction. Lowercases the keys when `normalizeAddress` is set. */
   private convertToMap(
     object?: { [k: string]: FilterActionSchema },
