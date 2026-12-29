@@ -210,22 +210,67 @@ export class ChainContext {
   ): Promise<ChainContext> {
     const { rpc, deploymentBlock } = options;
 
-    const provider = getProvider(rpc);
-    const chainId = (await provider.getNetwork()).chainId;
-
-    configureSdkAdapters(provider);
-
-    const registry = await Registry.load(
-      storage,
-      chainId.toString(),
-      deploymentBlock
+    const log = getLogger({ name: "init" });
+    const { provider, chainId } = await withRetry(
+      async () => {
+        const provider = getProvider(rpc);
+        const socket =
+          provider instanceof providers.WebSocketProvider
+            ? provider.websocket
+            : undefined;
+        try {
+          const network = provider.getNetwork();
+          // ethers can leave getNetwork pending after a WebSocket connection error.
+          const discovery = socket
+            ? Promise.race([
+                network,
+                new Promise<never>((_, reject) => {
+                  socket.onerror = () =>
+                    reject(new Error("RPC WebSocket connection failed"));
+                }),
+              ])
+            : network;
+          const { chainId } = await withTimeout(
+            discovery,
+            RPC_TIMEOUT_MS,
+            "RPC network discovery"
+          );
+          if (socket) socket.onerror = () => log.error("RPC WebSocket error");
+          return { provider, chainId };
+        } catch (error) {
+          socket?.close();
+          throw error;
+        }
+      },
+      {
+        attempts: options.oneShot ? WARM_UP_RPC_ATTEMPTS : Infinity,
+        baseDelayMs: WARM_UP_RPC_BASE_DELAY_MS,
+        maxDelayMs: 60_000,
+        onRetry: (attempt, _error, delayMs) =>
+          log.warn(
+            `Network discovery failed for ${options.name} on attempt ${attempt}. Retrying in ${delayMs}ms.`
+          ),
+      }
     );
 
-    // Save the context to the static map to be used by the API
-    const context = new ChainContext(options, provider, chainId, registry);
-    ChainContext.chains[chainId] = context;
+    try {
+      const registry = await Registry.load(
+        storage,
+        chainId.toString(),
+        deploymentBlock
+      );
+      if (ChainContext.chains[chainId])
+        throw new Error(`Duplicate network configuration for chain ${chainId}`);
 
-    return context;
+      const context = new ChainContext(options, provider, chainId, registry);
+      configureSdkAdapters(provider);
+      ChainContext.chains[chainId] = context;
+      return context;
+    } catch (error) {
+      if (provider instanceof providers.WebSocketProvider)
+        provider.websocket.close();
+      throw error;
+    }
   }
 
   /** Scans for registrations since the last saved block. In one-shot mode, it returns without subscribing to new blocks. */

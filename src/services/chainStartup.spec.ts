@@ -1,7 +1,7 @@
 import { constants, providers } from "ethers";
 import { ComposableCoW__factory, ContextOptions, Registry } from "../types";
 import { initLogging } from "../utils";
-import { ChainContext } from "./chain";
+import { ChainContext, RPC_TIMEOUT_MS } from "./chain";
 import type { DBService } from "./storage";
 
 jest.mock("ethers", () => {
@@ -13,7 +13,10 @@ jest.mock("ethers", () => {
 });
 
 beforeAll(() => initLogging({ logLevel: "ERROR" }));
-afterEach(() => jest.restoreAllMocks());
+afterEach(() => {
+  ChainContext.chains = {};
+  jest.restoreAllMocks();
+});
 
 const rpc = "https://example.invalid/v3/AbC123?token=XyZ";
 
@@ -44,10 +47,10 @@ it("preserves the case of the RPC path and query string", async () => {
 it("selects WebSockets without changing the URL", async () => {
   const url = "WSS://example.invalid/AbC123?token=XyZ";
   const socket = jest.mocked(providers.WebSocketProvider);
-  socket.mockImplementationOnce(() => {
-    throw new Error("socket selected");
-  });
-  await expect(start(url)).rejects.toThrow("socket selected");
+  const provider = new providers.StaticJsonRpcProvider(undefined, 1);
+  socket.mockImplementationOnce(() => provider as providers.WebSocketProvider);
+  const context = await start(url);
+  expect(context.provider).toBe(provider);
   expect(socket).toHaveBeenCalledWith(url);
 });
 
@@ -133,4 +136,40 @@ it("scans through a moving tip with unbounded pages and rejects a tip behind the
     "behind the saved checkpoint"
   );
   expect(logs).toHaveBeenCalledTimes(2);
+});
+
+it("rejects a second watcher for a resolved chain ID", async () => {
+  const first = await start();
+  await expect(start()).rejects.toThrow(
+    "Duplicate network configuration for chain 1"
+  );
+  expect(ChainContext.chains[1]).toBe(first);
+});
+
+it("closes a stalled discovery socket and recovers on a fresh connection", async () => {
+  jest.useFakeTimers({ doNotFake: ["performance", "setImmediate"] });
+  try {
+    const socket = { close: jest.fn() };
+    const good = new providers.StaticJsonRpcProvider(undefined, 1);
+    jest
+      .mocked(providers.WebSocketProvider)
+      .mockImplementationOnce(function (this: providers.WebSocketProvider) {
+        return Object.assign(this, {
+          websocket: socket,
+          getNetwork: () => new Promise(() => undefined),
+        });
+      })
+      .mockImplementationOnce(() => good as providers.WebSocketProvider);
+    const initializing = start("wss://example.invalid");
+    jest.advanceTimersByTime(RPC_TIMEOUT_MS);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(socket.close).toHaveBeenCalledTimes(1);
+    expect(Registry.load).not.toHaveBeenCalled();
+    jest.advanceTimersByTime(1000);
+    const context = await initializing;
+    expect(context.provider).toBe(good);
+    expect(Registry.load).toHaveBeenCalledTimes(1);
+  } finally {
+    jest.useRealTimers();
+  }
 });
