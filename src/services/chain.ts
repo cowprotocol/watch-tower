@@ -251,6 +251,7 @@ export class ChainContext {
         }
       );
     let lastPolledBlock: number | undefined;
+    let handlerDue = false;
     let { lastProcessedBlock } = this.registry;
     const { pageSize } = this;
 
@@ -318,7 +319,7 @@ export class ChainContext {
             log,
             provider,
           });
-          // Replay polls at the current tip. A later registration can make another poll necessary.
+          handlerDue ||= polled;
           lastPolledBlock = polled ? currentBlock.number : undefined;
         }
 
@@ -355,6 +356,26 @@ export class ChainContext {
       }
     } while (fromBlock <= currentBlock.number);
 
+    // Apply every registration through the tip before polling Aave.
+    if (this.orderHandler?.poll) {
+      const ordinaryDue = oneShot && lastPolledBlock !== currentBlock.number;
+      if (handlerDue || ordinaryDue) {
+        const scope = ordinaryDue ? undefined : "handler";
+        const deadline = oneShot
+          ? undefined
+          : handlerPollDeadline(this.watchdogTimeout, currentBlock.timestamp);
+        try {
+          await checkForAndPlaceOrder(this, currentBlock, deadline, scope);
+        } catch (error) {
+          if (!(error instanceof OrderPollError)) throw error;
+          log.error(
+            `Order polling failed at block ${currentBlock.number}`,
+            error
+          );
+        }
+      }
+    }
+
     this.sync = ChainSync.IN_SYNC;
     metrics.syncStatus.labels(chainId.toString()).set(1);
     log.info(
@@ -364,21 +385,7 @@ export class ChainContext {
     );
     log.debug(`Last processed block: ${JSON.stringify(lastProcessedBlock)}`);
 
-    // On chains with Aave enabled, poll once before exiting even if no new orders were registered. A borrower's health factor may have fallen.
-    if (oneShot) {
-      if (this.orderHandler?.poll && lastPolledBlock !== currentBlock.number) {
-        try {
-          await checkForAndPlaceOrder(this, currentBlock);
-        } catch (error) {
-          if (!(error instanceof OrderPollError)) throw error;
-          log.error(
-            `Order polling failed at block ${currentBlock.number}`,
-            error
-          );
-        }
-      }
-      return;
-    }
+    if (oneShot) return;
 
     return await this.subscribeToNewBlocks(currentBlock);
   }
@@ -568,7 +575,7 @@ async function processBlockEvent(
   context: ChainContext,
   block: providers.Block,
   events: providers.Log[],
-  pollBlock: providers.Block = block,
+  replayTip?: providers.Block,
   deadline?: number
 ) {
   const { chainId, processEveryNumBlocks } = context;
@@ -590,7 +597,9 @@ async function processBlockEvent(
 
     if (block.number % processEveryNumBlocks !== 0) return false;
     try {
-      await checkForAndPlaceOrder(context, pollBlock, deadline);
+      const scope =
+        replayTip && context.orderHandler?.poll ? "ordinary" : undefined;
+      await checkForAndPlaceOrder(context, replayTip ?? block, deadline, scope);
     } catch (error) {
       if (!(error instanceof OrderPollError)) throw error;
       // Poll results were saved. A failed order can retry after this checkpoint.

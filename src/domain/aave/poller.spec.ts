@@ -1050,10 +1050,15 @@ it.each([false, true])(
   }
 );
 
-it("does not repeat an ordinary poll after replaying a registration at the tip", async () => {
+it("replays ordinary orders but applies a dropped edit before polling Aave", async () => {
   const f = await fixture();
   await f.register(protector, address(10));
-  f.state.healthFactor = parseEther("1.15");
+  Object.assign(f.context, {
+    filterPolicy: new FilterPolicy({
+      defaultAction: "ACCEPT",
+      transactions: { [id("edit")]: "DROP" },
+    }),
+  });
   const ordinaryPoll = jest
     .spyOn(ordinary, "pollConditionalOrder")
     .mockResolvedValue({
@@ -1062,10 +1067,14 @@ it("does not repeat an ordinary poll after replaying a registration at the tip",
     });
   const { provider, registry } = f.context;
   const latest = { number: 100, timestamp: now, hash: id("block") };
-  registry.lastProcessedBlock = { ...latest, number: 99 };
-  jest
-    .spyOn(provider, "getBlock")
-    .mockResolvedValue(latest as ethers.providers.Block);
+  registry.lastProcessedBlock = { ...latest, number: 98 };
+  jest.spyOn(provider, "getBlock").mockImplementation(
+    async (tag) =>
+      ({
+        ...latest,
+        number: tag === "latest" ? 100 : Number(tag),
+      } as ethers.providers.Block)
+  );
   const log = cow.encodeEventLog("ConditionalOrderCreated", [
     protector,
     [handler, ethers.constants.HashZero, "0x"],
@@ -1075,6 +1084,12 @@ it("does not repeat an ordinary poll after replaying a registration at the tip",
       ...log,
       address: composableCow,
       transactionHash: id("registration"),
+      blockNumber: 99,
+    } as ethers.providers.Log,
+    {
+      ...log,
+      address: composableCow,
+      transactionHash: id("edit"),
       blockNumber: 100,
     } as ethers.providers.Log,
   ]);
@@ -1082,7 +1097,9 @@ it("does not repeat an ordinary poll after replaying a registration at the tip",
     .spyOn(provider, "getTransactionReceipt")
     .mockResolvedValue({ status: 1 } as ethers.providers.TransactionReceipt);
   await f.context.warmUp(true);
-  expect(ordinaryPoll).toHaveBeenCalledTimes(1);
+  expect(ordinaryPoll).toHaveBeenCalledTimes(2);
+  expect(f.sendOrder).not.toHaveBeenCalled();
+  expect(registry.numOrders).toBe(1);
 });
 
 it("polls once when Aave is enabled and the registry is already up to date", async () => {
