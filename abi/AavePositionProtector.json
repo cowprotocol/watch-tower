@@ -14,32 +14,6 @@
   },
   {
     "type": "function",
-    "name": "collateralReserveId",
-    "inputs": [],
-    "outputs": [
-      {
-        "name": "",
-        "type": "uint256",
-        "internalType": "uint256"
-      }
-    ],
-    "stateMutability": "view"
-  },
-  {
-    "type": "function",
-    "name": "debtReserveId",
-    "inputs": [],
-    "outputs": [
-      {
-        "name": "",
-        "type": "uint256",
-        "internalType": "uint256"
-      }
-    ],
-    "stateMutability": "view"
-  },
-  {
-    "type": "function",
     "name": "isValidSignature",
     "inputs": [
       {
@@ -68,9 +42,9 @@
     "inputs": [],
     "outputs": [
       {
-        "name": "inputs",
-        "type": "tuple",
-        "internalType": "struct IAavePositionProtector.PositionQuoteData",
+        "name": "",
+        "type": "tuple[]",
+        "internalType": "struct IAavePositionProtector.PositionQuoteData[]",
         "components": [
           {
             "name": "needsProtection",
@@ -93,19 +67,9 @@
                 "internalType": "uint32"
               },
               {
-                "name": "collateralToken",
-                "type": "address",
-                "internalType": "contract IERC20"
-              },
-              {
                 "name": "triggerHF",
                 "type": "uint64",
                 "internalType": "uint64"
-              },
-              {
-                "name": "debtToken",
-                "type": "address",
-                "internalType": "contract IERC20"
               },
               {
                 "name": "targetHF",
@@ -116,6 +80,23 @@
                 "name": "maxOraclePriceDiscountBps",
                 "type": "uint16",
                 "internalType": "uint16"
+              }
+            ]
+          },
+          {
+            "name": "pair",
+            "type": "tuple",
+            "internalType": "struct IAavePositionProtector.TokenPair",
+            "components": [
+              {
+                "name": "collateralToken",
+                "type": "address",
+                "internalType": "contract IERC20"
+              },
+              {
+                "name": "debtToken",
+                "type": "address",
+                "internalType": "contract IERC20"
               }
             ]
           },

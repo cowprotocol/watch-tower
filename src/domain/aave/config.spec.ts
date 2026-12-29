@@ -34,6 +34,10 @@ it("looks up verified deployments regardless of address case and rejects ambiguo
   expect(read({ [owner]: deployment })).toEqual({
     [owner.toLowerCase()]: deployment,
   });
+  const preferred = { ...deployment, funding: "collateral" as const };
+  expect(read({ [owner]: preferred })?.[owner.toLowerCase()]).toEqual(
+    preferred
+  );
   expect(() =>
     read({ [owner]: deployment, [owner.toLowerCase()]: deployment })
   ).toThrow("duplicate");

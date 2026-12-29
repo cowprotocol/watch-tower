@@ -2,34 +2,47 @@ import { ethers } from "ethers";
 import { abi as erc20Abi } from "@cowprotocol/contracts/lib/contracts/IERC20.json";
 import {
   AavePositionProtector__factory,
+  AaveV3PositionProtector__factory,
+  AaveV4PositionProtector__factory,
   AaveV3Pool__factory,
   AaveV4Spoke__factory,
   AaveV4Hub__factory,
   AaveV4Oracle__factory,
 } from "../../types";
 import { sampleQuoteInputs } from "./fixtures/quoteInputs";
-import { readAaveQuoteInputs } from "./market";
+import { readAavePairs } from "./market";
 import { AaveInputIssue } from "./outcome";
 import { AaveVersion } from "./types";
 
-// This reply from IAavePositionProtector at composable-cow 3150e2e catches field order changes that our own encoder would hide.
-const words =
-  "0 1 713fb300 2 e92596fd6290000 3 10a741a462780000 c8 8f0d180 20d0 75bcd15 eb5e06245ea0000 0 2 174876e800 12 5f5e100 6 1 5".split(
-    " "
-  );
-it("decodes a healthy V3 position from the Solidity bytes with just one RPC call", async () => {
+// Fixed ABI words catch changes to either tuple's field order.
+const reply = (words: string) =>
+  "0x" +
+  words
+    .split(" ")
+    .map((word) => word.padStart(64, "0"))
+    .join("");
+
+it("reads a healthy V3 position without fetching portfolio balances", async () => {
   const provider = new ethers.providers.StaticJsonRpcProvider(undefined, 1);
+  jest.spyOn(provider, "getCode").mockResolvedValue(signedCode);
   const read = jest
     .spyOn(provider, "call")
-    .mockResolvedValue(
-      "0x" + words.map((word) => word.padStart(64, "0")).join("")
+    .mockResolvedValueOnce(
+      reply("1 713fb300 e92596fd6290000 10a741a462780000 12c c0 1 2 3")
+    )
+    .mockResolvedValueOnce(
+      reply(
+        "20 1 0 1 713fb300 e92596fd6290000 10a741a462780000 12c 2 3 8f0d180 20d0 75bcd15 eb5e06245ea0000 0 2 174876e800 12 5f5e100 6 1 5"
+      )
     );
   const owner = ethers.utils.hexZeroPad("0x04", 20);
-  const inputs = await readAaveQuoteInputs(
+  const { read: load } = await readAavePairs(
     AavePositionProtector__factory.connect(owner, provider),
-    123
+    123,
+    { version: AaveVersion.V3, codeHash: ethers.utils.keccak256(signedCode) }
   );
-  expect(read).toHaveBeenCalledTimes(1);
+  const inputs = await load(0);
+  expect(read).toHaveBeenCalledTimes(2);
   expect(read.mock.calls[0][1]).toBe(123);
   expect(inputs).toMatchObject({
     needsProtection: false,
@@ -58,9 +71,9 @@ function marketReader(
     reserveCount = 3,
     collateralSupply = 63,
     flashLoans = true,
-    userConfiguration = 2,
     secondaryActive = true,
     premium = 0,
+    userConfiguration = 2,
   } = {}
 ) {
   const statuses = jest.fn((id: ethers.BigNumber) => [!id.eq(1), !id.isZero()]);
@@ -84,7 +97,8 @@ function marketReader(
     borrower,
   ] = [1, 2, 3, 5, 6, 7, 8, 9, 10].map(address);
   const inputs = sampleQuoteInputs({
-    config: { market, collateralToken: sell, debtToken: buy },
+    config: { market },
+    pair: { collateralToken: sell, debtToken: buy },
     flashLender: lender,
   });
   const pool = AaveV3Pool__factory.createInterface();
@@ -108,14 +122,31 @@ function marketReader(
     contracts.set(at, { abi, replies });
   }
 
-  serve(protector.address, protector.interface, {
-    quoteInputs: () => [inputs],
+  const v4 = version === AaveVersion.V4;
+  const adapter = v4
+    ? AaveV4PositionProtector__factory
+    : AaveV3PositionProtector__factory;
+  const abi = new ethers.utils.Interface([
+    ...protector.interface.fragments,
+    ...adapter.createInterface().fragments,
+  ]);
+  const second = {
+    ...inputs,
+    pair: { collateralToken: address(12), debtToken: buy },
+  };
+  const quoteInputs = jest.fn(() => [v4 ? [inputs, second] : [inputs]]);
+  serve(protector.address, abi, {
+    getConfig: () => [
+      inputs.config,
+      v4
+        ? [
+            [0, 1],
+            [2, 1],
+          ]
+        : [[sell, buy]],
+    ],
+    quoteInputs,
     borrower: () => [borrower],
-    collateralReserveId: () => {
-      if (failV4) throw Error("V4 RPC unavailable");
-      return [0];
-    },
-    debtReserveId: () => [1],
   });
 
   // A freeze alone does not disable flash loans.
@@ -124,16 +155,17 @@ function marketReader(
     frozen: 1n << 57n,
     flashEnabled: flashLoans ? 1n << 63n : 0n,
   };
+  const flags = jest.fn(() => [
+    { data: reserve.active | reserve.frozen | reserve.flashEnabled },
+  ]);
   serve(lender, pool, {
-    getConfiguration: () => [
-      { data: reserve.active | reserve.frozen | reserve.flashEnabled },
-    ],
+    getConfiguration: flags,
     getReserveAToken: () => [vault],
     getVirtualUnderlyingBalance: () => [65],
   });
   serve(vault, token, { totalSupply: () => [63] });
-  for (const asset of [sell, buy])
-    serve(asset, token, { balanceOf: () => [70] });
+  for (const asset of [sell, buy, second.pair.collateralToken])
+    serve(ethers.utils.getAddress(asset), token, { balanceOf: () => [70] });
 
   if (version === AaveVersion.V3) {
     const collateralAToken = address(11);
@@ -156,14 +188,17 @@ function marketReader(
     });
   } else {
     serve(market, spoke, {
+      getReserveCount: () => {
+        if (failV4) throw Error("V4 RPC unavailable");
+        return [reserveCount];
+      },
       getUserLastRiskPremium: () => [premium],
-      getReserveCount: () => [reserveCount],
       ORACLE: () => [oracle],
       getReserve: ([reserveId]) => {
         const id = reserveId.toNumber();
         return [
           {
-            underlying: [sell, buy][id] ?? address(9 + id),
+            underlying: [sell, buy, second.pair.collateralToken][id],
             hub: id === 1 ? debtHub : collateralHub,
             assetId: id,
             decimals: 2,
@@ -174,7 +209,7 @@ function marketReader(
         ];
       },
       getUserReserveStatus: ([id]) => statuses(id),
-      getUserSuppliedAssets: () => [101],
+      getUserSuppliedAssets: ([id]) => [id.isZero() ? 120 : 101],
       getUserTotalDebt: () => [29],
       getDynamicReserveConfig: ([, configKey]) => {
         expect(configKey).toBe(7);
@@ -211,11 +246,6 @@ function marketReader(
     const { name, args } = contract.abi.parseTransaction({
       data: String(tx.data),
     });
-    if (
-      !replied &&
-      (name === "collateralReserveId" || name === "debtReserveId")
-    )
-      checksBeforeFirstReply.add(name);
     if (!replied && (name === "getConfiguration" || name === marketCheck)) {
       checksBeforeFirstReply.add(name);
       // Give the other call a chance to start without relying on how fast the test machine is.
@@ -227,11 +257,15 @@ function marketReader(
       contract.replies[name](args)
     );
   });
+  const read = (deadline?: number) =>
+    readAavePairs(protector, BLOCK, deployment, deadline);
   return {
+    flags,
+    quoteInputs,
     checksBeforeFirstReply,
     statuses,
-    load: (deadline?: number) =>
-      readAaveQuoteInputs(protector, BLOCK, deployment, deadline),
+    read,
+    load: async (deadline?: number) => (await read(deadline)).read(0),
     code,
     failReserveRead: () => {
       failV4 = true;
@@ -272,6 +306,7 @@ it("keeps V3 withdrawals available when the lender disables flash loans", async 
   const reader = marketReader(AaveVersion.V3, { flashLoans: false });
   expect((await reader.load()).limits).toMatchObject({
     flashLiquidity: 0n,
+    collateralFlashLiquidity: 0n,
     collateralLiquidity: 51n,
   });
 });
@@ -284,17 +319,43 @@ it("caps each V3 withdrawal and flash loan at its own aToken supply", async () =
   });
 });
 
+it.each([
+  ["absent", 0n],
+  ["disabled", 1n << 56n],
+  ["paused", (1n << 56n) | (1n << 60n) | (1n << 63n)],
+] as const)(
+  "checks collateral when the first V4 debt reserve is %s",
+  async (_, data) => {
+    const reader = marketReader(AaveVersion.V4);
+    reader.flags.mockReturnValueOnce([{ data }]);
+    const { read } = await reader.read();
+    expect((await read(0)).limits).toMatchObject({
+      flashLiquidity: 0n,
+      collateralFlashLiquidity: 63n,
+      collateralLiquidity: 46n,
+    });
+    expect(reader.checksBeforeFirstReply.size).toBe(2);
+    await read(1);
+    expect(reader.flags).toHaveBeenCalledTimes(3);
+  }
+);
+
+it("propagates a lender RPC failure during prefetch", async () => {
+  const reader = marketReader(AaveVersion.V4);
+  reader.flags.mockImplementationOnce(() => {
+    throw Error("lender RPC failed");
+  });
+  await expect(reader.load()).rejects.toThrow("lender RPC failed");
+  expect(reader.flags).toHaveBeenCalledTimes(1);
+});
+
 it("values all V4 positions with refreshed collateral factors and reads each selected asset's Hub", async () => {
   const reader = marketReader(AaveVersion.V4);
-  const inputs = await reader.load();
+  const { read } = await reader.read();
+  const inputs = await read(0);
   // Each base unit is worth 300 / 100 = 3. Collateral rounds down from 101 × 3 × 75% to 227. Debt is 29 × 3 = 87.
   expect(reader.checksBeforeFirstReply).toEqual(
-    new Set([
-      "collateralReserveId",
-      "debtReserveId",
-      "getReserveCount",
-      "getConfiguration",
-    ])
+    new Set(["getReserveCount", "getConfiguration"])
   );
   expect(inputs.portfolio).toEqual({
     collateralReserveId: "0",
@@ -308,6 +369,18 @@ it("values all V4 positions with refreshed collateral factors and reads each sel
     collateralLiquidity: 46n,
     debtRoundingBuffer: 3n,
   });
+  const second = await read(1);
+  expect(second.pair.collateralToken).toBe(
+    ethers.utils.getAddress(address(12))
+  );
+  expect(second.portfolio).toMatchObject({
+    collateralReserveId: "2",
+    otherAdjustedCollateral: 270n,
+    otherDebt: 87n,
+  });
+  expect(reader.quoteInputs).toHaveBeenCalledTimes(1);
+  expect(reader.statuses).toHaveBeenCalledTimes(3);
+  expect(reader.code).toHaveBeenCalledTimes(1);
 });
 
 it.each([0, 1])(
@@ -328,7 +401,7 @@ it.each([0, 1])(
   }
 );
 
-it("rejects missing V4 reserve IDs and unverified Protector code", async () => {
+it("rejects failed V4 reserve reads and unverified Protector code", async () => {
   const reader = marketReader(AaveVersion.V4);
   reader.failReserveRead();
   await expect(reader.load()).rejects.toThrow("V4 RPC unavailable");

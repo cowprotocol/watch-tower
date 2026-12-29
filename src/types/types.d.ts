@@ -34,6 +34,7 @@ export interface Config {
       [k: string]: {
         version: 3 | 4;
         codeHash: string;
+        funding?: "debt" | "collateral";
       };
     };
     filterPolicy: {

@@ -18,6 +18,8 @@ import {
   type AaveRuleState,
 } from "./types";
 
+type TrackedInputs = AaveQuoteInputs & { nextPair?: number };
+
 /** The Protector address, registered conditional order, block and deadline for checking a saved repayment. */
 export type TrackingContext = {
   context: ChainContext;
@@ -29,7 +31,7 @@ export type TrackingContext = {
   computeUid: (order: Order) => string;
   metricLabels: string[];
   /** Reads the borrower's position before a resend, while an order is open or after it expires without a trade. */
-  readInputs: () => Promise<AaveQuoteInputs>;
+  readInputs: () => Promise<TrackedInputs | undefined>;
 };
 
 /** Checks whether the saved repayment traded, retries it if eligible and returns when to poll again. */
@@ -106,7 +108,7 @@ export async function trackOrder(
   // The borrower's health factor can fall below the trigger again before the order expires.
   if (blockTimestamp < tracked.validTo) {
     const inputs = await poll.readInputs();
-    if (!inputs.needsProtection || !inputs.limits)
+    if (!inputs?.needsProtection || !inputs.limits)
       return retry(
         "The accepted order cannot execute with the current position, trigger or permissions."
       );
@@ -121,7 +123,8 @@ export async function trackOrder(
     tracked.state === AttemptState.Accepted
       ? await poll.readInputs().catch(() => undefined)
       : undefined;
-  recordExpiry(poll, state, tracked, inputs);
+  const currentInputs = rule.tx === registration ? inputs : undefined;
+  recordExpiry(poll, state, tracked, currentInputs);
   delete state.attempt;
   const { borrower, market } = tracked.terms.position;
   if (
@@ -178,8 +181,8 @@ function checkOrderbook(poll: TrackingContext, attempt: AaveOrderAttempt) {
     if (rule.tx !== registrationTx) return false;
     const inputs = await poll.readInputs();
     if (
+      !inputs?.needsProtection ||
       !inputs.limits ||
-      !inputs.needsProtection ||
       !savedTermsFit(inputs, attempt) ||
       !matchesSavedOrder(owner, attempt, payload, inputs, poll.computeUid)
     )
@@ -214,15 +217,14 @@ function recordExpiry(
   { context, owner, blockNumber }: TrackingContext,
   state: AaveRuleState,
   tracked: AaveOrderAttempt,
-  inputs: AaveQuoteInputs | undefined
+  inputs: TrackedInputs | undefined
 ) {
   const { terms, uid } = tracked;
   if (
-    tracked.state !== AttemptState.Accepted ||
     !inputs?.needsProtection ||
     terms.position.market !== inputs.config.market ||
-    terms.sellToken !== inputs.config.collateralToken ||
-    terms.buyToken !== inputs.config.debtToken
+    terms.sellToken !== inputs.pair.collateralToken ||
+    terms.buyToken !== inputs.pair.debtToken
   ) {
     delete state.previousMiss;
     return;
@@ -244,6 +246,7 @@ function recordExpiry(
       .labels(String(context.chainId))
       .setToCurrentTime();
   state.previousMiss = uid;
+  if (inputs.nextPair !== undefined) state.nextPair = inputs.nextPair;
 }
 
 /** Returns true if another unexpired order for this borrower has a matching original or current market, or its current market is unknown. */

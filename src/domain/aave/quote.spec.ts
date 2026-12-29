@@ -8,6 +8,7 @@ import {
 import { ethers } from "ethers";
 import { TimeoutError } from "../../utils/timeout";
 
+import { apiError } from "../orderbook/fixtures/error";
 import { buyBook, response } from "./fixtures/orderbook";
 import { decodedQuoteInputs } from "./fixtures/quoteInputs";
 import { type AaveQuoteInputs } from "./market";
@@ -29,16 +30,24 @@ const oracleRate = 1_000_000_000n;
 /** Converts a decimal string to a bigint scaled by 10^18 for WETH amounts and health factors. */
 const wei = (amount: string) => parseEther(amount).toBigInt();
 
+function requestedLoan(request: Pick<OrderQuoteRequest, "appData">) {
+  if (!request.appData) throw Error("Missing loan appData");
+  return JSON.parse(request.appData).metadata.flashloan;
+}
+
 /** The balances, protection settings and other values a test can replace in the Protector's response. */
-type InputOverrides = Parameters<typeof decodedQuoteInputs>[0];
+type InputOverrides = Parameters<typeof decodedQuoteInputs>[0] & {
+  limits?: Partial<NonNullable<AaveQuoteInputs["limits"]>>;
+};
 
 /** Creates a V3 position with enough liquidity to borrow the full debt and withdraw all collateral. */
-function snapshot({ config, position, ...rest }: InputOverrides = {}) {
+function snapshot({ config, position, limits, ...rest }: InputOverrides = {}) {
   const inputs = decodedQuoteInputs({
     flashLoanFeeBps: 5,
     flashLender: market,
     ...rest,
-    config: { market, collateralToken: collateral, debtToken: debt, ...config },
+    config: { market, ...config },
+    pair: { collateralToken: collateral, debtToken: debt },
     position,
   });
   return {
@@ -50,6 +59,7 @@ function snapshot({ config, position, ...rest }: InputOverrides = {}) {
       flashLiquidity: inputs.position.debt.toBigInt(),
       collateralLiquidity: inputs.position.collateralBalance.toBigInt(),
       debtRoundingBuffer: 0n,
+      ...limits,
     },
   };
 }
@@ -59,6 +69,7 @@ function portfolio(overrides: InputOverrides = {}, otherDebt = 0n) {
   const base = snapshot(overrides);
   return {
     ...base,
+    v3Totals: undefined,
     limits: { ...base.limits, version: AaveVersion.V4, debtRoundingBuffer: 1n },
     portfolio: {
       collateralReserveId: "0",
@@ -98,6 +109,162 @@ function checkTarget(
   expect(result.estimatedCollateralDebit).toBeLessThanOrEqual(allowance);
 }
 
+it("defaults to debt for V4 stock collateral and prices both choices including fees", async () => {
+  const rate = 10n * oracleRate;
+  const price = (funding?: "debt" | "collateral", cash = wei("1.2")) =>
+    checkedQuote(
+      buyBook((buy) => buy * rate + 100n, { feeAmount: "100" }),
+      portfolio({
+        collateralOraclePrice: parseUnits("100", 8),
+        position: { collateralBalance: wei("1.2"), allowance: wei("1.2") },
+        limits: {
+          funding,
+          collateralFlashLiquidity: cash,
+        },
+      })
+    );
+  const usdc = await price("debt");
+  expect((await price()).order).toEqual(usdc.order);
+  expect((await price(undefined, 0n)).order).toEqual(usdc.order);
+  expect(requestedLoan(usdc).token).toBe(debt);
+  const stock = await price("collateral");
+  const loan = requestedLoan(stock);
+  expect(loan.token).toBe(collateral);
+  expect(stock.order.buyAmount).toBe(String(stock.principal));
+  const budget = (stock.principal * rate * 10000n) / 9700n;
+  expect(BigInt(loan.amount)).toBe((budget * 10000n) / 10005n);
+
+  const usdcCost = loanRepayment(usdc.principal, 5n) * rate + 100n;
+  const cap = BigInt(stock.order.sellAmount);
+  const stockCost = stock.principal * rate + 100n + (cap * 5n + 9999n) / 10000n;
+  expect(BigInt(usdc.order.sellAmount)).toBe(usdcCost + 1n);
+  expect(stockCost + 1n).toBeLessThanOrEqual(cap);
+  expect(stockCost * usdc.principal).toBeGreaterThan(
+    usdcCost * stock.principal
+  );
+});
+
+it("reserves cash for the withdrawal only on the same V3 pool", async () => {
+  const cash = wei("0.055") + 1n;
+  const limits = {
+    funding: "collateral" as const,
+    collateralFlashLiquidity: cash,
+  };
+  const shared = await checkedQuote(oracleBook(), snapshot({ limits }));
+  expect(requestedLoan(shared).amount).toBe(String(cash / 2n));
+  expect(2n * BigInt(shared.order.sellAmount)).toBeLessThanOrEqual(cash);
+  const separate = await checkedQuote(
+    oracleBook(),
+    snapshot({ limits, flashLender: hexZeroPad("0x05", 20) })
+  );
+  expect(BigInt(requestedLoan(separate).amount)).toBeGreaterThan(cash / 2n);
+});
+
+it("buys 18-decimal stock debt with 6-decimal USDC when stock cash is insufficient", async () => {
+  const inputs = portfolio({
+    collateralDecimals: 6,
+    collateralOraclePrice: parseUnits("1", 8),
+    debtDecimals: 18,
+    debtOraclePrice: parseUnits("100", 8),
+    position: {
+      collateralBalance: 120_000_000,
+      allowance: 120_000_000,
+      debt: wei("0.92"),
+      collateralDebitBuffer: 2,
+    },
+    limits: {
+      flashLiquidity: wei("0.01"),
+      collateralFlashLiquidity: 30_000_000n,
+    },
+  });
+  const api = buyBook((buy) => (buy + 9_999_999_999n) / 10_000_000_000n + 10n, {
+    feeAmount: "10",
+  });
+  const result = await checkedQuote(api, inputs);
+  expect(result.order.buyAmount).toBe(String(result.principal));
+  expect(result.principal).toBeGreaterThan(wei("0.25"));
+  for (const [request] of api.getQuote.mock.calls) {
+    const loan = requestedLoan(request);
+    expect(loan.token).toBe(collateral);
+    expect(BigInt(loan.amount)).toBeLessThanOrEqual(30_000_000n);
+  }
+  expect(BigInt(result.order.sellAmount)).toBeLessThanOrEqual(
+    BigInt(requestedLoan(result).amount)
+  );
+});
+
+function twoSidedBook(fee = 0n) {
+  const buy = oracleBook(fee);
+  const getQuote = jest.fn(async (request: OrderQuoteRequest) => {
+    const count = getQuote.mock.calls.length;
+    await Promise.resolve();
+    expect(getQuote).toHaveBeenCalledTimes(count);
+    if ("buyAmountAfterFee" in request) return buy.getQuote(request);
+    if (!("sellAmountBeforeFee" in request))
+      throw Error("Expected a capped SELL");
+    const sold = BigInt(request.sellAmountBeforeFee) - fee;
+    return response(request, {
+      buyAmount: String(sold / oracleRate),
+      sellAmount: String(sold),
+      feeAmount: String(fee),
+    });
+  });
+  return { getQuote };
+}
+
+it.each([
+  [20_000_000n, 0n],
+  [29_000_000n, wei("0.001")],
+])(
+  "tries debt BUY and SELL before collateral at limit %s with fee %s",
+  async (flashLiquidity, fee) => {
+    const api = twoSidedBook(fee);
+    const result = await checkedQuote(
+      api,
+      portfolio({
+        limits: { flashLiquidity, collateralFlashLiquidity: wei("0.12") },
+      })
+    );
+    const calls = api.getQuote.mock.calls.map(([r]) => [
+      r.kind,
+      requestedLoan(r).token,
+    ]);
+    expect(calls.slice(0, 3)).toEqual([
+      [OrderKind.BUY, debt],
+      [OrderKind.SELL, debt],
+      [OrderKind.BUY, collateral],
+    ]);
+    expect(result.principal).toBeGreaterThan(flashLiquidity);
+    expect(requestedLoan(result).token).toBe(collateral);
+  }
+);
+
+it("rejects BUY and SELL when the premium cannot fit the oracle limit", async () => {
+  const inputs = portfolio({
+    config: { maxOraclePriceDiscountBps: 0 },
+    limits: { flashLiquidity: 0n, collateralFlashLiquidity: wei("0.12") },
+  });
+  const api = twoSidedBook(100n);
+  expect(await quote(api, inputs)).toMatchObject({
+    code: QuoteError.BELOW_ORACLE,
+  });
+  expect(api.getQuote.mock.calls.map(([r]) => r.kind)).toEqual([
+    OrderKind.BUY,
+    OrderKind.SELL,
+  ]);
+});
+
+it("uses the SELL price for a collateral-funded BUY", async () => {
+  const limits = { flashLiquidity: 0n, collateralFlashLiquidity: wei("0.12") };
+  const api = twoSidedBook(100n);
+  api.getQuote.mockRejectedValueOnce(apiError(404, "NoLiquidity"));
+  const result = await checkedQuote(api, portfolio({ limits }));
+  expect(result.order.kind).toBe(OrderKind.BUY);
+  expect(requestedLoan(result).token).toBe(collateral);
+  expect(result.order.buyAmount).toBe(String(result.principal));
+  expect(result.quoteId).toBeUndefined();
+});
+
 it("buys the principal and premium by the borrower's earlier expiry", async () => {
   const api = buyBook();
   const validTo = expiry - 1;
@@ -130,7 +297,7 @@ it("buys the principal and premium by the borrower's earlier expiry", async () =
   expect(result.order).toMatchObject({
     receiver: protector,
     kind: OrderKind.BUY,
-    sellAmount: wei("0.029").toString(),
+    sellAmount: (wei("0.029") + 1n).toString(),
     buyAmount: repayment.toString(),
     feeAmount: "0",
     partiallyFillable: true,
@@ -179,7 +346,8 @@ it.each(["unavailable", "outside tolerance", "exaggerated SELL"] as const)(
     const api = {
       getQuote: jest.fn(async (request: OrderQuoteRequest) => {
         if ("buyAmountAfterFee" in request) {
-          if (scenario !== "outside tolerance") throw Error("NoLiquidity");
+          if (scenario !== "outside tolerance")
+            throw apiError(404, "NoLiquidity");
           // Selling twice the oracle cost breaches the floor at every loan size.
           return response(request, {
             buyAmount: request.buyAmountAfterFee,
@@ -222,9 +390,21 @@ it.each(["unavailable", "outside tolerance", "exaggerated SELL"] as const)(
     });
     // Only the swap cost scales with the debt tokens we need. The fee stays fixed.
     expect(BigInt(result.order.sellAmount)).toBe(
-      (buy * (budget - fee) + proceeds - 1n) / proceeds + fee
+      (buy * (budget - fee) + proceeds - 1n) / proceeds + fee + 1n
     );
     checkTarget(result, inputs);
+  }
+);
+
+it.each([apiError(429), apiError(503), Error("offline")])(
+  "stops V4 pricing on an Orderbook failure %s",
+  async (error) => {
+    const api = buyBook();
+    api.getQuote.mockRejectedValue(error);
+    await expect(quote(api, portfolio())).rejects.toBe(error);
+    expect(api.getQuote).toHaveBeenCalledTimes(1);
+    api.getQuote.mockRejectedValueOnce(apiError(404, "NoLiquidity"));
+    await expect(quote(api, portfolio())).rejects.toBe(error);
   }
 );
 
@@ -233,12 +413,29 @@ noLoan.limits.flashLiquidity = 0n;
 const noWithdrawal = portfolio();
 noWithdrawal.limits.collateralLiquidity = 0n;
 const tooMuchDebt = portfolio({}, parseUnits("100", 8).toBigInt());
+const tooMuchV3Debt = snapshot();
+tooMuchV3Debt.v3Totals.otherDebt = tooMuchDebt.portfolio.otherDebt;
+const dust = snapshot({ position: { collateralBalance: 1 } });
 const healthy = snapshot({ needsProtection: false });
 it.each([
   ["healthy", healthy, QuoteError.QUOTE_UNAVAILABLE],
   ["no lender cash", noLoan, QuoteError.LOAN_UNAVAILABLE],
+  [
+    "V4 has no liquid loan",
+    portfolio({ limits: { flashLiquidity: 0n, collateralFlashLiquidity: 0n } }),
+    QuoteError.LOAN_UNAVAILABLE,
+  ],
+  [
+    "V3 has no explicit collateral choice",
+    snapshot({
+      limits: { flashLiquidity: 0n, collateralFlashLiquidity: wei("0.05") },
+    }),
+    QuoteError.LOAN_UNAVAILABLE,
+  ],
+  ["rounding uses all collateral", dust, QuoteError.PAIR_UNREACHABLE],
   ["no withdrawal cash", noWithdrawal, QuoteError.PAIR_UNREACHABLE],
   ["other debt prevents recovery", tooMuchDebt, QuoteError.PAIR_UNREACHABLE],
+  ["other V3 debt", tooMuchV3Debt, QuoteError.PAIR_UNREACHABLE],
 ] as const)("skips the Orderbook when %s", async (_, inputs, code) => {
   const api = buyBook();
   expect(await quote(api, inputs)).toMatchObject({ ok: false, code });
@@ -385,10 +582,6 @@ it.each([
     { flashLoanFeeBps: 0, position: { collateralFactorBps: 9600 } },
     "Refresh the position collateral configuration",
   ],
-  [
-    { position: { collateralBalance: 1 } },
-    "collateral approval or supply cannot cover the target",
-  ],
 ] as const)(
   "skips pricing an unusable position %o",
   async (overrides, reason) => {
@@ -442,9 +635,7 @@ const wideDiscount = () =>
 const oracleBook = (fee = 0n) =>
   buyBook((buy) => buy * oracleRate + fee, { feeAmount: String(fee) });
 const requestedPrincipals = (api: ReturnType<typeof buyBook>) =>
-  api.getQuote.mock.calls.map(
-    ([r]) => JSON.parse(r.appData ?? "{}").metadata.flashloan.amount
-  );
+  api.getQuote.mock.calls.map(([r]) => requestedLoan(r).amount);
 
 async function checkedQuote(
   api: ReturnType<typeof buyBook>,
@@ -486,6 +677,26 @@ it.each(["1.013514", "0.986486"])(
     expect(api.getQuote).toHaveBeenCalledTimes(1);
   }
 );
+
+it("uses collateral when debt liquidity cannot cover the smallest V4 refresh", async () => {
+  // Refreshed health is 1.201. Selling one unit requires repaying three after rounding.
+  const supply = 120_100_000n;
+  const inputs = portfolio({
+    collateralDecimals: 6,
+    collateralOraclePrice: parseUnits("1", 8),
+    position: {
+      collateralBalance: supply,
+      allowance: supply,
+      debt: 84_000_000,
+    },
+    limits: { flashLiquidity: 2n, collateralFlashLiquidity: supply },
+  });
+  const api = buyBook((buy) => buy + 1_000_000n, { feeAmount: "1000000" });
+  const result = await checkedQuote(api, inputs);
+  expect(requestedLoan(result).token).toBe(collateral);
+  for (const [request] of api.getQuote.mock.calls)
+    expect(requestedLoan(request).token).toBe(collateral);
+});
 
 it("uses a fixed fee to resize a small V4 refresh across reserves once", async () => {
   const inputs = portfolio({}, parseUnits("8", 8).toBigInt());
@@ -648,7 +859,7 @@ it("does not use a valid WBTC rate probe if the smaller BUY fails", async () => 
     .mockRejectedValueOnce(new TimeoutError("quote", 1000))
     .mockRejectedValueOnce(new TimeoutError("SELL fallback", 1000));
   const result = await quote(api, inputs);
-  expect(result.ok).toBe(false);
+  expect(result).toMatchObject({ ok: false, code: QuoteError.QUOTE_TIMEOUT });
   expect(api.getQuote.mock.calls.map(([r]) => r.kind)).toEqual([
     OrderKind.BUY,
     OrderKind.BUY,
@@ -731,7 +942,7 @@ it("resizes a successful quote at a 20% discount with fresh loan metadata", asyn
   expect(requestedPrincipals(api)).toEqual(["64409371", "26878919"]);
   expect(second.appDataHash).not.toBe(first.appDataHash);
   expect(result.order.appData).toBe(second.appDataHash);
-  expect(result.order.sellAmount).toBe("26892359000000000");
+  expect(result.order.sellAmount).toBe("26892359000000001");
 });
 
 it.each([
@@ -831,3 +1042,17 @@ it("prices a V4 refresh even when one unit of collateral costs many debt units",
   const result = await checkedQuote(api, input);
   expect(result.principal).toBe(wei("0.00194"));
 });
+
+it.each([apiError(429), apiError(503, undefined, "30")])(
+  "respects cooldowns during optional resizing (%s)",
+  async (error) => {
+    const api = oracleBook();
+    api.getQuote
+      .mockImplementationOnce(oracleBook().getQuote)
+      .mockRejectedValueOnce(error);
+    await expect(
+      quote(api, portfolio({ config: { maxOraclePriceDiscountBps: 2000 } }))
+    ).rejects.toBe(error);
+    expect(api.getQuote).toHaveBeenCalledTimes(2);
+  }
+);

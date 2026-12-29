@@ -1,0 +1,59 @@
+[
+  {
+    "type": "function",
+    "name": "getConfig",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "tuple",
+        "internalType": "struct IAavePositionProtector.PositionProtectionConfig",
+        "components": [
+          {
+            "name": "market",
+            "type": "address",
+            "internalType": "address"
+          },
+          {
+            "name": "expiry",
+            "type": "uint32",
+            "internalType": "uint32"
+          },
+          {
+            "name": "triggerHF",
+            "type": "uint64",
+            "internalType": "uint64"
+          },
+          {
+            "name": "targetHF",
+            "type": "uint64",
+            "internalType": "uint64"
+          },
+          {
+            "name": "maxOraclePriceDiscountBps",
+            "type": "uint16",
+            "internalType": "uint16"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "type": "tuple[]",
+        "internalType": "struct IAavePositionProtector.TokenPair[]",
+        "components": [
+          {
+            "name": "collateralToken",
+            "type": "address",
+            "internalType": "contract IERC20"
+          },
+          {
+            "name": "debtToken",
+            "type": "address",
+            "internalType": "contract IERC20"
+          }
+        ]
+      }
+    ],
+    "stateMutability": "view"
+  }
+]

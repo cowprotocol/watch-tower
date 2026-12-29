@@ -1,5 +1,7 @@
 import type { OrderCreation } from "@cowprotocol/sdk-order-book";
 
+export type AaveFunding = "debt" | "collateral";
+
 /** The version of the borrower's Aave market. V3 uses a Pool and V4 uses a Spoke. */
 export enum AaveVersion {
   V3 = 3,
@@ -25,7 +27,7 @@ type AttemptMetadata = {
   fromBlock: number;
   /** The signed trade limits and loan amount. Each token amount is a decimal string in base units. */
   terms: {
-    /** The borrower and market covered by the signed order, even after the Protector changes markets. */
+    /** The borrower, market and any V4 reserve IDs used when the order was created. */
     position: { borrower: string; market: string } & (
       | { version: AaveVersion.V3 }
       | {
@@ -39,6 +41,8 @@ type AttemptMetadata = {
     sellToken: string;
     buyToken: string;
     principal: string;
+    /** Amounts in collateral units. Omitted for debt loans. */
+    collateralLoan?: { hint: string; quotedSpend: string };
     buyAmount: string;
     sellAmount: string;
   };
@@ -62,6 +66,8 @@ export type AaveOrderAttempt =
 export type AaveRuleState = {
   /** The market address from the last position read for the current registration. */
   currentMarket?: string;
+  /** Index where the next poll starts checking pairs. */
+  nextPair?: number;
   /** Earliest time to contact the Orderbook again after a rejection or rate limit. */
   retryAfter?: number;
   attempt?: AaveOrderAttempt;

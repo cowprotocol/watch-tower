@@ -35,7 +35,7 @@ The handler decides whether a repayment can trade in parts. After a restart, Wat
 
 `aavePollingConcurrency` sets the maximum number of owners Watchtower can poll together. It defaults to one. Only owners whose orders all use the Aave handler can run together. Watchtower checks each owner's orders in sequence.
 
-For HTTP polling, use an RPC endpoint that supports JSON-RPC batches. Watchtower checks the chain once per position read and groups calls for the same block. It cancels a request after two seconds or when the read deadline expires, whichever comes first.
+For HTTP polling, use an RPC endpoint that supports JSON-RPC batches. When a poll needs position data, Watchtower checks the chain once and groups calls for the same block. It fetches quote inputs only when needed and reuses them across approved pairs. Each read gets up to 15 seconds, including retries, and must finish before the poll deadline. It cancels a request after two seconds or when the read deadline expires, whichever comes first.
 
 If time remains, Watchtower retries a timeout, network failure or HTTP 408, 502, 503 or 504 once. It skips the retry when the server sends `Retry-After`. These retries never send orders.
 

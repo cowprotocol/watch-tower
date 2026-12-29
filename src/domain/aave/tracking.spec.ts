@@ -39,11 +39,8 @@ function fixture(pageSize = 2) {
   const logs = jest.spyOn(provider, "getLogs").mockResolvedValue([]);
   const readInputs = jest.fn().mockResolvedValue({
     needsProtection: true,
-    config: {
-      market: position.market,
-      debtToken: buyToken,
-      collateralToken: sellToken,
-    },
+    config: { market: position.market },
+    pair: { collateralToken: sellToken, debtToken: buyToken },
   } as AaveQuoteInputs);
 
   const context: Pick<ChainContext, "chainId" | "provider" | "pageSize"> = {
@@ -83,7 +80,7 @@ it("keeps tracking a full-fill BUY when Settlement reports less than the signed 
   expect(f.readInputs).not.toHaveBeenCalled();
 });
 
-it("stops tracking a partially filled BUY at expiry without counting a miss", async () => {
+it("releases a partial BUY at expiry without counting a miss", async () => {
   const f = fixture();
   f.attempt.terms.partial = true;
   f.call.mockResolvedValue(filled(10));
@@ -218,6 +215,18 @@ it.each([
     report.mockRestore();
   }
 );
+
+it("checks settlement without reading the position after an unconfirmed order expires", async () => {
+  const f = fixture(0);
+  f.rule.aave = { attempt: pendingAttempt(uid, validTo) };
+  jest
+    .spyOn(f.provider, "getBlock")
+    .mockResolvedValue({ timestamp: validTo } as ethers.providers.Block);
+  await f.poll(100, validTo + 60);
+  expect(f.call).toHaveBeenCalled();
+  expect(f.readInputs).not.toHaveBeenCalled();
+  expect(f.rule.aave.attempt).toBeUndefined();
+});
 
 it("skips the resend when the registration changes during the UID lookup", async () => {
   const f = fixture();
