@@ -694,6 +694,18 @@ it("finds the original V4 reserves after a restart and reordering", async () => 
   expect(f.rule().aave?.attempt?.uid).toBe(uid);
 });
 
+it("replaces a pending order at expiry after a lost response", async () => {
+  const f = await fixture();
+  f.sendOrder.mockRejectedValueOnce(Error("connection closed"));
+  await f.poll();
+  f.getOrder.mockRejectedValue(apiError(404));
+  await f.poll(24);
+  expect(f.sendOrder).toHaveBeenCalledTimes(1);
+  await f.poll(25);
+  expect(f.sendOrder).toHaveBeenCalledTimes(2);
+  expect(f.rule().aave?.attempt?.validTo).toBe(now + 600);
+});
+
 it("resumes at the next pair after an unfilled expiry and restart", async () => {
   const f = await fixture();
   f.state.collaterals.push(alternate);
