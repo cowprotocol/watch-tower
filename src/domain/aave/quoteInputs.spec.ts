@@ -155,16 +155,17 @@ function marketReader(
     frozen: 1n << 57n,
     flashEnabled: flashLoans ? 1n << 63n : 0n,
   };
+  const flags = jest.fn(() => [
+    { data: reserve.active | reserve.frozen | reserve.flashEnabled },
+  ]);
   serve(lender, pool, {
-    getConfiguration: () => [
-      { data: reserve.active | reserve.frozen | reserve.flashEnabled },
-    ],
+    getConfiguration: flags,
     getReserveAToken: () => [vault],
     getVirtualUnderlyingBalance: () => [65],
   });
   serve(vault, token, { totalSupply: () => [63] });
-  for (const asset of [sell, buy])
-    serve(asset, token, { balanceOf: () => [70] });
+  for (const asset of [sell, buy, second.pair.collateralToken])
+    serve(ethers.utils.getAddress(asset), token, { balanceOf: () => [70] });
 
   if (version === AaveVersion.V3) {
     const collateralAToken = address(11);
@@ -259,6 +260,7 @@ function marketReader(
   const read = (deadline?: number) =>
     readAavePairs(protector, BLOCK, deployment, deadline);
   return {
+    flags,
     quoteInputs,
     checksBeforeFirstReply,
     statuses,
@@ -304,6 +306,7 @@ it("keeps V3 withdrawals available when the lender disables flash loans", async 
   const reader = marketReader(AaveVersion.V3, { flashLoans: false });
   expect((await reader.load()).limits).toMatchObject({
     flashLiquidity: 0n,
+    collateralFlashLiquidity: 0n,
     collateralLiquidity: 51n,
   });
 });
@@ -314,6 +317,36 @@ it("caps each V3 withdrawal and flash loan at its own aToken supply", async () =
     flashLiquidity: 63n,
     collateralLiquidity: 40n,
   });
+});
+
+it.each([
+  ["absent", 0n],
+  ["disabled", 1n << 56n],
+  ["paused", (1n << 56n) | (1n << 60n) | (1n << 63n)],
+] as const)(
+  "checks collateral when the first V4 debt reserve is %s",
+  async (_, data) => {
+    const reader = marketReader(AaveVersion.V4);
+    reader.flags.mockReturnValueOnce([{ data }]);
+    const { read } = await reader.read();
+    expect((await read(0)).limits).toMatchObject({
+      flashLiquidity: 0n,
+      collateralFlashLiquidity: 63n,
+      collateralLiquidity: 46n,
+    });
+    expect(reader.checksBeforeFirstReply.size).toBe(2);
+    await read(1);
+    expect(reader.flags).toHaveBeenCalledTimes(3);
+  }
+);
+
+it("propagates a lender RPC failure during prefetch", async () => {
+  const reader = marketReader(AaveVersion.V4);
+  reader.flags.mockImplementationOnce(() => {
+    throw Error("lender RPC failed");
+  });
+  await expect(reader.load()).rejects.toThrow("lender RPC failed");
+  expect(reader.flags).toHaveBeenCalledTimes(1);
 });
 
 it("values all V4 positions with refreshed collateral factors and reads each selected asset's Hub", async () => {

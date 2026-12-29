@@ -1,5 +1,7 @@
 import type { OrderCreation } from "@cowprotocol/sdk-order-book";
 
+export type AaveFunding = "debt" | "collateral";
+
 /** The version of the borrower's Aave market. V3 uses a Pool and V4 uses a Spoke. */
 export enum AaveVersion {
   V3 = 3,
@@ -39,6 +41,8 @@ type AttemptMetadata = {
     sellToken: string;
     buyToken: string;
     principal: string;
+    /** Amounts in collateral units. Omitted for debt loans. */
+    collateralLoan?: { hint: string; quotedSpend: string };
     buyAmount: string;
     sellAmount: string;
   };

@@ -94,6 +94,8 @@ async function fixture({
     collaterals: [sellToken],
     filled: 0n,
     allowance: parseEther("0.25"),
+    flashLoanFeeBps: 5,
+    collateralOraclePrice: 1000e8,
   };
   /** Encodes the Protector's current quote inputs. A health factor of 1.10 or lower triggers protection. */
   const input = (collateralToken: string, market: string) => {
@@ -112,7 +114,8 @@ async function fixture({
         allowance,
       },
       flashLender: pool,
-      flashLoanFeeBps: 5,
+      flashLoanFeeBps: state.flashLoanFeeBps,
+      collateralOraclePrice: state.collateralOraclePrice,
     });
   };
 
@@ -666,8 +669,15 @@ it.each([false, true])("resends the same UID (partial %s)", async (partial) => {
   expect(f.sign).toHaveBeenCalledTimes(1);
 });
 
-it("finds the original V4 reserves after a restart and reordering", async () => {
-  const f = await fixture({ v4: true });
+it.each([
+  [AaveVersion.V4, "debt"],
+  [AaveVersion.V4, "collateral"],
+  [AaveVersion.V3, "collateral"],
+] as const)("restores V%i %s after a restart", async (version, funding) => {
+  const f = await fixture({ v4: version === AaveVersion.V4 });
+  const deployment = f.context.aaveDeployments?.[protector];
+  if (!deployment) throw Error("Missing Aave deployment");
+  deployment.funding = funding;
   jest
     .spyOn(portfolio, "readV4Portfolio")
     .mockResolvedValue(async ({ collateralReserveId, debtReserveId }) => ({
@@ -682,28 +692,50 @@ it("finds the original V4 reserves after a restart and reordering", async () => 
     }));
   f.sendOrder.mockRejectedValueOnce(Error("connection closed"));
   await f.poll();
-  const uid = f.rule().aave?.attempt?.uid;
+  const original = f.rule().aave?.attempt;
+  const loan = JSON.parse(f.sendOrder.mock.calls[0][0].appData).metadata
+    .flashloan;
+  expect(loan.token).toBe(funding === "debt" ? buyToken : sellToken);
+  const terms = original?.terms;
+  expect(loan.amount).toBe(terms?.collateralLoan?.hint ?? terms?.principal);
+  if (funding === "debt")
+    expect(original?.terms).not.toHaveProperty("collateralLoan");
+  deployment.funding = funding === "debt" ? "collateral" : "debt";
   await f.restart();
+  expect(f.rule().aave?.attempt).toEqual(original);
   f.getOrder.mockRejectedValue(apiError(404));
   f.state.collaterals = [alternate];
   await f.poll(1);
   expect(f.sendOrder).toHaveBeenCalledTimes(1);
   f.state.collaterals.push(sellToken);
+  f.state.flashLoanFeeBps = 10;
   await f.poll(2);
+  expect(f.sendOrder).toHaveBeenCalledTimes(1);
+  f.state.flashLoanFeeBps = 5;
+  f.state.collateralOraclePrice *= 2;
+  await f.poll(3);
+  expect(f.sendOrder).toHaveBeenCalledTimes(1);
+  f.state.collateralOraclePrice /= 2;
+  await f.poll(4);
   expect(f.sendOrder.mock.calls[1][0]).toEqual(f.sendOrder.mock.calls[0][0]);
-  expect(f.rule().aave?.attempt?.uid).toBe(uid);
+  expect(f.rule().aave?.attempt?.uid).toBe(original?.uid);
+  expect(f.sign).toHaveBeenCalledTimes(1);
 });
 
 it("replaces a pending order at expiry after a lost response", async () => {
   const f = await fixture();
   f.sendOrder.mockRejectedValueOnce(Error("connection closed"));
   await f.poll();
+  const deployment = f.context.aaveDeployments?.[protector];
+  if (!deployment) throw Error("Missing Aave deployment");
+  deployment.funding = "collateral";
   f.getOrder.mockRejectedValue(apiError(404));
   await f.poll(24);
   expect(f.sendOrder).toHaveBeenCalledTimes(1);
   await f.poll(25);
   expect(f.sendOrder).toHaveBeenCalledTimes(2);
   expect(f.rule().aave?.attempt?.validTo).toBe(now + 600);
+  expect(f.rule().aave?.attempt?.terms.collateralLoan).toBeDefined();
 });
 
 it("resumes at the next pair after an unfilled expiry and restart", async () => {

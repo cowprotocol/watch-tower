@@ -34,7 +34,7 @@ export function readAaveConfig({
     throw new Error("Aave protection requires an explicit protector owner");
 
   const deployments: Record<string, AaveDeployment> = {};
-  for (const [owner, { version, codeHash }] of Object.entries(
+  for (const [owner, { version, codeHash, funding }] of Object.entries(
     aaveDeployments
   )) {
     // Lowercase keys let us catch duplicate addresses written with different capitalization.
@@ -42,11 +42,16 @@ export function readAaveConfig({
     if (
       deployments[address] ||
       ![AaveVersion.V3, AaveVersion.V4].includes(version) ||
+      (funding !== undefined && !["debt", "collateral"].includes(funding)) ||
       // Startup checks that the hash is 32 bytes long. Watchtower checks the deployed code before quoting.
       !utils.isHexString(codeHash, 32)
     )
       throw new Error("Invalid or duplicate Aave deployment");
-    deployments[address] = { version, codeHash: codeHash.toLowerCase() };
+    deployments[address] = {
+      version,
+      codeHash: codeHash.toLowerCase(),
+      funding,
+    };
   }
 
   return { handler, deployments, concurrency };

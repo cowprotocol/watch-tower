@@ -11,7 +11,7 @@ import { BPS, ceilDiv, min } from "./math";
 import { AaveInputError, AaveInputIssue } from "./outcome";
 import { AAVE_REQUEST_TIMEOUT_MS } from "./request";
 import { checkDeadline, readV4Portfolio, reserveBatches } from "./portfolio";
-import { AaveVersion } from "./types";
+import { type AaveFunding, AaveVersion } from "./types";
 
 // V3 packs the reserve's status and permissions into one integer.
 const ACTIVE = 1n << 56n;
@@ -21,7 +21,11 @@ const FLASH_LOANS_ENABLED = 1n << 63n;
 const RAY = 10n ** 27n;
 
 /** The Aave version and runtime bytecode hash the operator expects at this Protector address. */
-export type AaveDeployment = { version: AaveVersion; codeHash: string };
+export type AaveDeployment = {
+  version: AaveVersion;
+  codeHash: string;
+  funding?: AaveFunding;
+};
 
 /** The borrower's protection terms, balances, prices and flash loan details returned by the Protector. */
 type ProtectorInputs = Awaited<
@@ -40,6 +44,9 @@ export type AaveQuoteInputs = Omit<ProtectorInputs[number], keyof unknown[]> & {
     borrower: string;
     /** Maximum flash loan in debt token base units. */
     flashLiquidity: bigint;
+    /** Maximum flash loan in collateral token base units. */
+    collateralFlashLiquidity?: bigint;
+    funding?: AaveFunding;
     /** Maximum withdrawal in collateral token base units. */
     collateralLiquidity: bigint;
     /** Extra debt that can remain when a partial repayment rounds down, in debt token base units. */
@@ -78,6 +85,7 @@ async function poolLiquidity(
 ) {
   const at = { blockTag };
   const aTokenAddress = await pool.getReserveAToken(asset, at);
+  if (aTokenAddress === ethers.constants.AddressZero) return 0n;
   const aToken = new Contract(aTokenAddress, erc20Abi, pool.provider);
   const underlying = new Contract(asset, erc20Abi, pool.provider);
 
@@ -201,7 +209,8 @@ export async function readAavePairs(
       inputs,
       await shared,
       until,
-      "collateralReserveId" in pair ? pair : undefined
+      "collateralReserveId" in pair ? pair : undefined,
+      deployment?.funding
     );
   }
   return { market: settings.market, expiry: settings.expiry, pairs, read };
@@ -269,22 +278,37 @@ async function readLimits(
   inputs: AaveQuoteInputs,
   shared: Awaited<ReturnType<typeof readMarket>>,
   deadline: number,
-  pair?: { collateralReserveId: BigNumber; debtReserveId: BigNumber }
+  pair?: { collateralReserveId: BigNumber; debtReserveId: BigNumber },
+  funding?: AaveFunding
 ): Promise<AaveQuoteInputs> {
   const { version, borrower, lender } = shared;
   const { collateralToken, debtToken } = inputs.pair;
   if (inputs.flashLender !== lender.pool.address)
     throw new AaveInputError(AaveInputIssue.ReservePairChanged);
   checkDeadline(deadline);
+
+  async function loans(canWithdraw = true) {
+    const flashLiquidity = await lender.flashLiquidity(debtToken, deadline);
+    const checkCollateral =
+      funding === "collateral" ||
+      (version === AaveVersion.V4 && inputs.position.debt.gt(flashLiquidity));
+    checkDeadline(deadline);
+    const collateralFlashLiquidity =
+      canWithdraw && checkCollateral
+        ? await lender.flashLiquidity(collateralToken, deadline)
+        : 0n;
+    return { flashLiquidity, collateralFlashLiquidity, funding };
+  }
+
   if (version === AaveVersion.V4) {
     if (!pair) throw new AaveInputError(AaveInputIssue.InvalidReserveIds);
-    const [flashLiquidity, { portfolio, ...limits }] = await Promise.all([
-      lender.flashLiquidity(debtToken, deadline),
+    const [funds, { portfolio, ...limits }] = await Promise.all([
+      loans(),
       shared.portfolio({ ...pair, collateralToken, debtToken }),
     ]);
     return {
       ...inputs,
-      limits: { version, borrower, flashLiquidity, ...limits },
+      limits: { version, borrower, ...funds, ...limits },
       portfolio,
     };
   }
@@ -307,8 +331,8 @@ async function readLimits(
   const canWithdraw = zeroLtv.size === 0 || zeroLtv.has(collateralToken);
   const fullRepaymentOnly =
     !canWithdraw && debts === 1 && debt === selectedDebt;
-  const [flashLiquidity, collateralLiquidity, index] = await Promise.all([
-    lender.flashLiquidity(debtToken, deadline),
+  const [funds, collateralLiquidity, index] = await Promise.all([
+    loans(canWithdraw || fullRepaymentOnly),
     canWithdraw || fullRepaymentOnly
       ? shared.liquidity(collateralToken, deadline)
       : 0n,
@@ -329,7 +353,7 @@ async function readLimits(
     limits: {
       version,
       borrower,
-      flashLiquidity,
+      ...funds,
       collateralLiquidity,
       debtRoundingBuffer,
     },

@@ -84,12 +84,12 @@ export async function pollAaveProtection(
       }
     }
 
-    const readPairs = async () => {
+    const readPairs = async (funding = deployment?.funding) => {
       const snapshot = await readPosition((provider, until) =>
         readAavePairs(
           protector.connect(provider),
           blockNumber,
-          deployment,
+          deployment && { ...deployment, funding },
           until
         )
       );
@@ -118,7 +118,9 @@ export async function pollAaveProtection(
     const { position, sellToken, buyToken } = tracked.terms;
     // Config and pair reads each get up to 15 seconds within the same poll.
     const loadInputs = async () => {
-      const { market, expiry, pairs, read } = await readPairs();
+      const { market, expiry, pairs, read } = await readPairs(
+        tracked.terms.collateralLoan ? "collateral" : "debt"
+      );
       if (market !== position.market || (expiry && expiry <= blockTimestamp))
         return;
       const index = pairs.findIndex((pair) =>
@@ -404,6 +406,7 @@ async function quoteAndSubmit(
           : { version: AaveVersion.V3 }),
       },
       principal: quote.principal.toString(),
+      ...(quote.collateralLoan && { collateralLoan: quote.collateralLoan }),
       sellToken: payload.sellToken,
       buyToken: payload.buyToken,
       sellAmount: payload.sellAmount,

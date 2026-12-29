@@ -245,7 +245,7 @@ it("requires a V4 repayment to reduce debt after rounding even if the refreshed 
     buffered.validateNewBuy({
       principal: buyAmount,
       buyAmount,
-      sellAmount: 1n,
+      sellAmount: 2n,
     });
   expect(check(3n)).toMatchObject({ code: QuoteError.BELOW_ORACLE });
   expect(check(4n).ok).toBe(true);
