@@ -111,7 +111,8 @@ export async function pollAaveProtection(
       orderBookTime(blockTimestamp) < rule.aave.retryAfter
     )
       return retryAt(rule.aave.retryAfter, "Aave Orderbook cooldown");
-    if (!tracked) return await quoteAndSubmit(poll, protector, readPairs);
+    const quote = () => quoteAndSubmit(poll, protector, readPairs);
+    if (!tracked) return await quote();
 
     // An edit can move or remove a pair. Keep tracking the UID until it closes.
     const { position, sellToken, buyToken } = tracked.terms;
@@ -137,7 +138,7 @@ export async function pollAaveProtection(
     };
     let snapshot: ReturnType<typeof loadInputs> | undefined;
     const readInputs = () => (snapshot ??= loadInputs());
-    const result = await trackOrder({ ...poll, readInputs });
+    const result = await trackOrder({ ...poll, readInputs }, quote);
     // A partial fill can skip the quote read. An edited market still blocks competing orders.
     if (
       !snapshot &&
