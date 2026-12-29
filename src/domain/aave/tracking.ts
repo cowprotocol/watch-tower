@@ -34,12 +34,14 @@ export type TrackingContext = {
 
 /** Checks whether the saved repayment traded, retries it if eligible and returns when to poll again. */
 export async function trackOrder(
-  poll: TrackingContext
+  poll: TrackingContext,
+  requote?: () => Promise<PollResultErrors>
 ): Promise<PollResultErrors> {
   const { rule, blockTimestamp } = poll;
   const state = rule.aave;
   if (!state?.attempt) return retry("The Aave attempt was cleared");
   const previous = state.attempt;
+  const registration = rule.tx;
 
   // A lost reply can hide a partial fill. We need the amount already bought before deciding whether to resend.
   const progress = previous.terms.partial
@@ -121,6 +123,20 @@ export async function trackOrder(
       : undefined;
   recordExpiry(poll, state, tracked, inputs);
   delete state.attempt;
+  const { borrower, market } = tracked.terms.position;
+  if (
+    requote &&
+    tracked.state === AttemptState.Pending &&
+    registration === rule.tx &&
+    !hasLiveOrder(
+      poll.context.registry.ownerOrders.values(),
+      rule,
+      borrower,
+      market,
+      blockTimestamp
+    )
+  )
+    return requote();
   return retry("Previous Aave order expired. Check the config again.");
 }
 
