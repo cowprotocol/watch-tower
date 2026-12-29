@@ -36,10 +36,11 @@ import {
   getLogger,
   handleOnChainCustomError,
   metrics,
+  remainingRequestTime,
   TimeoutError,
   withTimeout,
 } from "../../utils";
-import { handlerFor, type OrderHandler } from "../handlers";
+import { handlerFor } from "../handlers";
 import { badOrder, policy } from "./filtering";
 import { pollConditionalOrder } from "./poll";
 
@@ -161,6 +162,12 @@ const ordinaryPreviews = new WeakMap<
   ConditionalOrder,
   { tx: string; result: PollResult }
 >();
+// A live poll can run out of time while the SDK is still submitting the order.
+const pendingPosts = new WeakMap<
+  ConditionalOrder,
+  { uid: string; post: ReturnType<typeof postDiscreteOrder> }
+>();
+const resumeRule = new WeakMap<Set<ConditionalOrder>, ConditionalOrder>();
 const CHUNK_SIZE = 50; // How many orders to process before saving
 /** `lastApiError` value used to scope a run of consecutive request timeouts */
 const TIMEOUT_ERROR_KEY = "Timeout";
@@ -181,7 +188,7 @@ export const ORDER_BOOK_API_TIMEOUT_MS = 40_000;
 /** Polling finished and the registry was saved, but one or more orders failed. */
 export class OrderPollError extends Error {}
 
-/** Reserve half the remaining watchdog window for other work and the registry write. */
+/** Leave half the window for other work and at least a second for queued blocks sharing a timestamp. */
 export function handlerPollDeadline(
   watchdogTimeout = WATCHDOG_TIMEOUT_DEFAULT_SECS,
   previousBlockTimestamp?: number
@@ -191,10 +198,18 @@ export function handlerPollDeadline(
     previousBlockTimestamp === undefined
       ? 0
       : Math.max(0, now - previousBlockTimestamp * 1000);
-  return (
-    now +
-    Math.min(RPC_TIMEOUT_MS, Math.max(0, watchdogTimeout * 1000 - elapsed) / 2)
-  );
+  const remaining = watchdogTimeout * 1000 - elapsed;
+  const reserve = watchdogTimeout > 1 ? 1_000 : 0;
+  const budget = Math.min(Math.floor(remaining / 2), remaining - reserve);
+  return now + Math.max(0, Math.min(RPC_TIMEOUT_MS, budget));
+}
+
+function resumeAt<T>(items: Iterable<T>, match: (item: T) => boolean) {
+  const entries = Array.from(items);
+  const start = entries.findIndex(match);
+  return start > 0
+    ? entries.slice(start).concat(entries.slice(0, start))
+    : entries;
 }
 
 /** Polls the selected owners' conditional orders and submits any orders they produce, unless this is a dry run. */
@@ -232,10 +247,7 @@ export async function checkForAndPlaceOrder(
   }
 
   /** Polls one owner's conditional orders in sequence, even when other owners run in parallel. */
-  async function pollOwner(
-    owner: string,
-    conditionalOrders: Set<ConditionalOrder>
-  ) {
+  async function pollOwner(owner: string, orders: Set<ConditionalOrder>) {
     const ownerNumber = ++ownerCounter;
     const log = getLogger({
       ...loggerParams,
@@ -243,17 +255,24 @@ export async function checkForAndPlaceOrder(
     });
 
     function stopWatching(order: ConditionalOrder) {
-      conditionalOrders.delete(order);
+      orders.delete(order);
       metrics.activeOrdersTotal.labels(chainId.toString()).dec();
     }
 
     log.debug(
-      `Process owner ${ownerNumber}/${numOwners}. Owner=${owner}. Orders=${conditionalOrders.size}`
+      `Process owner ${ownerNumber}/${numOwners}. Owner=${owner}. Orders=${orders.size}`
     );
+
+    const next = resumeRule.get(orders);
+    if (next) resumeRule.delete(orders);
+    const conditionalOrders = next
+      ? resumeAt(orders, (order) => order === next)
+      : orders;
 
     // An owner that already went first must yield, even if it has more rules.
     let hadFullTurn = false;
-    function deferIfOutOfTime(handler?: OrderHandler) {
+    function deferIfOutOfTime() {
+      const handler = context.orderHandler;
       if (!handler?.poll || deadline === undefined || Date.now() < deadline)
         return false;
       if (!hadFullTurn && ownerNumber < firstDeferred) {
@@ -348,7 +367,11 @@ export async function checkForAndPlaceOrder(
         continue;
       }
 
-      if (deferIfOutOfTime(handler)) continue;
+      if (deferIfOutOfTime()) {
+        if (orders.size > 1 && !resumeRule.has(orders))
+          resumeRule.set(orders, conditionalOrder);
+        continue;
+      }
       hadFullTurn ||= updatedCount === 0;
 
       log.info(`${logOrderDetails}`, conditionalOrder.params);
@@ -362,14 +385,14 @@ export async function checkForAndPlaceOrder(
         context,
         ownerNumber,
         orderNumber,
-        deadline ?? handlerPollDeadline(context.watchdogTimeout)
+        context.orderHandler?.poll ? deadline : undefined
       );
 
       // A new registration clears the old schedule. Ignore a late result that would put it back.
       if (registrationTx !== conditionalOrder.tx) continue;
 
       if (pollResult.result === PollResultCode.TRY_NEXT_BLOCK)
-        deferIfOutOfTime(handler);
+        deferIfOutOfTime();
 
       if (hints) {
         hints.set(conditionalOrder, {
@@ -426,15 +449,12 @@ export async function checkForAndPlaceOrder(
     }
   }
 
-  // Rotate only after a timeout. Keep the registry and each owner's rule order intact.
+  // Rotate only after a timeout, without changing the registry.
   const resume = context.orderHandler?.resumeOwner;
   let owners: Iterable<[string, Set<ConditionalOrder>]> = ownerOrders;
   if (resume && context.orderHandler) {
     delete context.orderHandler.resumeOwner;
-    const entries = Array.from(ownerOrders);
-    const start = entries.findIndex(([owner]) => owner === resume);
-    if (start > 0)
-      owners = entries.slice(start).concat(entries.slice(0, start));
+    owners = resumeAt(ownerOrders, ([owner]) => owner === resume);
   }
   for (const [owner, orders] of owners) {
     // A previous run may have saved orders for owners outside the current `--only-owner` list.
@@ -486,7 +506,7 @@ async function processConditionalOrder(
   context: ChainContext,
   ownerNumber: number,
   orderNumber: number,
-  deadline: number
+  deadline?: number
 ): Promise<PollResult> {
   const { provider, orderBookApi, dryRun, chainId } = context;
   const { handler } = conditionalOrder.params;
@@ -515,7 +535,7 @@ async function processConditionalOrder(
         rule: conditionalOrder,
         blockNumber,
         blockTimestamp,
-        deadline,
+        deadline: deadline ?? handlerPollDeadline(context.watchdogTimeout),
         computeUid: (order) => getOrderUid(chainId, order, owner),
         metricLabels,
       });
@@ -539,7 +559,20 @@ async function processConditionalOrder(
       orderBookApi,
     };
 
-    let pollResult = await pollConditionalOrder(
+    const wait = <T>(request: Promise<T>) => {
+      if (deadline === undefined) return request;
+      const ms = remainingRequestTime(deadline, RPC_TIMEOUT_MS);
+      return withTimeout(request, ms, "poll order");
+    };
+    const pending = !dryRun && pendingPosts.get(conditionalOrder);
+    if (pending) {
+      const result = await wait(pending.post);
+      pendingPosts.delete(conditionalOrder);
+      if (result.result !== PollResultCode.SUCCESS) return result;
+      conditionalOrder.orders.set(pending.uid, OrderStatus.SUBMITTED);
+    }
+
+    const read = pollConditionalOrder(
       conditionalOrder.id,
       pollParams,
       conditionalOrder.params,
@@ -549,11 +582,12 @@ async function processConditionalOrder(
       orderNumber
     );
 
+    let pollResult = await wait(read);
     if (!pollResult) {
       // Unsupported Order Type (unknown handler)
       // For now, fallback to legacy behavior
       // TODO: Decide in the future what to do. Probably, move the error handling to the SDK and kill the poll Legacy
-      pollResult = await metrics.measureTime({
+      const legacy = metrics.measureTime({
         action: () =>
           pollLegacy(
             context,
@@ -569,6 +603,7 @@ async function processConditionalOrder(
         durationMetric: metrics.pollingOnChainDurationSeconds,
         totalRunsMetric: metrics.pollingOnChainChecksTotal,
       });
+      pollResult = await wait(legacy);
     }
 
     // This should be impossible to reach, but satisfies the compiler
@@ -608,8 +643,12 @@ async function processConditionalOrder(
 
     // Place order, if the orderUid has not been submitted or filled
     if (!conditionalOrder.orders.has(orderUid)) {
-      // Place order
-      const placeOrderResult = await postDiscreteOrder({
+      if (deadline !== undefined && Date.now() >= deadline)
+        return {
+          result: PollResultCode.TRY_NEXT_BLOCK,
+          reason: "Poll deadline reached",
+        };
+      const post = postDiscreteOrder({
         conditionalOrder,
         orderUid,
         order: { ...orderToSubmit, from: owner, signature },
@@ -622,6 +661,11 @@ async function processConditionalOrder(
         ownerNumber,
         orderNumber,
       });
+
+      if (!dryRun && deadline !== undefined)
+        pendingPosts.set(conditionalOrder, { uid: orderUid, post });
+      const placeOrderResult = await wait(post);
+      pendingPosts.delete(conditionalOrder);
 
       // In case of error, return early
       if (placeOrderResult.result !== PollResultCode.SUCCESS) {
@@ -646,6 +690,8 @@ async function processConditionalOrder(
       signature,
     };
   } catch (e: any) {
+    if (e instanceof TimeoutError && deadline !== undefined)
+      return { result: PollResultCode.TRY_NEXT_BLOCK, reason: e.message };
     metrics.pollingUnexpectedErrorsTotal.labels(...metricLabels).inc();
     return {
       result: PollResultCode.UNEXPECTED_ERROR,

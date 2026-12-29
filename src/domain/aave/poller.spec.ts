@@ -1003,8 +1003,13 @@ it("keeps an ordinary order eligible after an Aave-enabled dry run", async () =>
   expect(preview).toHaveBeenCalledTimes(2);
   await f.restart();
   f.state.healthFactor = parseEther("1.20");
-  f.sendOrder.mockResolvedValueOnce(id("ordinary"));
-  await f.poll(6);
+  const post = gate();
+  f.sendOrder.mockReturnValueOnce(post.wait.then(() => id("ordinary")));
+  const block = { number: 106, timestamp: now + 72 } as ethers.providers.Block;
+  await checkForAndPlaceOrder(f.context, block, Date.now() + 1);
+  expect(f.sendOrder).toHaveBeenCalledTimes(1);
+  post.release();
+  await f.poll(7);
   expect(f.sendOrder).toHaveBeenCalledTimes(1);
 });
 
@@ -1330,16 +1335,16 @@ it("checks every due owner in one-shot mode even if the first uses its whole bud
   );
 });
 
-it("gives the next owner a turn even if the first has more rules", async () => {
+it("resumes the next owner and the first owner's deferred rule", async () => {
   const f = await fixture();
   const other = address(8);
   Object.assign(f.context, { addresses: [protector, other] });
-  const first = f.rule();
-  f.context.registry.ownerOrders.set(
-    protector,
-    new Set([first, { ...first, tx: id("second") }])
-  );
-  await f.register(other);
+  await f.register(protector, address(10));
+  await f.register(other, address(10));
+  const twap = jest.spyOn(ordinary, "pollConditionalOrder").mockResolvedValue({
+    result: PollResultCode.TRY_NEXT_BLOCK,
+    reason: "ordinary order",
+  });
   jest
     .spyOn(protection, "pollAaveProtection")
     .mockImplementation(async ({ deadline }) => {
@@ -1349,6 +1354,12 @@ it("gives the next owner a turn even if the first has more rules", async () => {
   const block = { number: 100, timestamp: now } as ethers.providers.Block;
   await checkForAndPlaceOrder(f.context, block, Date.now() + 24_000);
   expect(f.context.orderHandler?.resumeOwner).toBe(other);
+  expect(twap).not.toHaveBeenCalled();
+  await checkForAndPlaceOrder(f.context, block, Date.now() + 24_000);
+  expect(twap.mock.calls.map(([, input]) => input.owner)).toEqual([
+    other,
+    protector,
+  ]);
 });
 
 it("resumes the earliest interrupted owner when parallel polls finish out of order", async () => {
@@ -1445,6 +1456,11 @@ it("resumes the interrupted owner once, then gives the deferred owner a turn", a
     // B used its entire turn, so C must get the next one.
     await visit(103, now + 60);
     expect(poll.mock.calls[3][0].owner).toBe(c);
+
+    f.clock.mockReturnValue(start + 119_500);
+    jest.spyOn(provider, "getLogs").mockResolvedValueOnce([]);
+    await visit(104, now + 119);
+    expect(poll).toHaveBeenCalledTimes(4);
   } finally {
     jest.useRealTimers();
   }
