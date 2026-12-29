@@ -64,6 +64,7 @@ it("replays block 99 before 100 even when the RPC returns logs in reverse order"
       (blockNumber) =>
         ({
           ...event,
+          address: constants.AddressZero,
           blockNumber,
           transactionHash: constants.HashZero,
         } as providers.Log)
@@ -77,13 +78,23 @@ it("replays block 99 before 100 even when the RPC returns logs in reverse order"
         hash: constants.HashZero,
       } as providers.Block)
   );
-  // Only the order of the checkpoints matters here.
   provider.getTransactionReceipt = jest.fn().mockResolvedValue(null);
   const saved: number[] = [];
-  jest.spyOn(registry, "write").mockImplementation(async () => {
-    saved.push(registry.lastProcessedBlock!.number);
+  const write = jest.spyOn(registry, "write").mockImplementation(async () => {
+    if (registry.lastProcessedBlock)
+      saved.push(registry.lastProcessedBlock.number);
   });
+  write.mockRejectedValueOnce(Error("registration write failed"));
+  await expect(context.warmUp(true)).rejects.toThrow(
+    "registration write failed"
+  );
+  expect(registry.lastProcessedBlock).toBeNull();
+  write.mockRejectedValueOnce(Error("checkpoint write failed"));
+  await expect(context.warmUp(true)).rejects.toThrow("checkpoint write failed");
+  expect(registry.lastProcessedBlock).toBeNull();
   await context.warmUp(true);
   // The last write marks the end of the page.
   expect(saved).toEqual([99, 100, 100]);
+  expect(registry.numOrders).toBe(1);
+  expect(provider.getTransactionReceipt).not.toHaveBeenCalled();
 });

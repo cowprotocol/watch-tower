@@ -603,7 +603,7 @@ async function processBlockEvent(
   pollBlock: providers.Block = block,
   deadline?: number
 ) {
-  const { provider, chainId, processEveryNumBlocks } = context;
+  const { chainId, processEveryNumBlocks } = context;
   const timer = metrics.processBlockDurationSeconds
     .labels(context.chainId.toString())
     .startTimer();
@@ -614,54 +614,24 @@ async function processBlockEvent(
     blockNumber: block.number,
   });
 
-  let hasErrors = false;
-  for (const event of events) {
-    const receipt = await provider.getTransactionReceipt(event.transactionHash);
-
-    if (receipt) {
-      log.debug(`Process new order event of TX ${event.transactionHash}`);
-      const result = await processNewOrderEvent(context, event)
-        .then(() => true)
-        .catch((e) => {
-          hasErrors = true;
-          log.error(
-            `Error processing new order event of TX ${event.transactionHash}:`,
-            e
-          );
-          return false;
-        });
-      log.info(
-        `Result of processing new order event of TX ${
-          event.transactionHash
-        }: ${_formatResult(result)}`
-      );
+  try {
+    for (const event of events) {
+      await processNewOrderEvent(context, event);
       metrics.eventsProcessedTotal.labels(chainId.toString()).inc();
     }
+
+    if (block.number % processEveryNumBlocks !== 0) return false;
+    try {
+      await checkForAndPlaceOrder(context, pollBlock, deadline);
+    } catch (error) {
+      if (!(error instanceof OrderPollError)) throw error;
+      // Poll results were saved. A failed order can retry after this checkpoint.
+      log.error(`Order polling failed at block ${block.number}`, error);
+    }
+    return true;
+  } finally {
+    timer();
   }
-
-  const shouldProcessBlock = block.number % processEveryNumBlocks === 0;
-
-  if (shouldProcessBlock) {
-    const result = await checkForAndPlaceOrder(context, pollBlock, deadline)
-      .then(() => true)
-      .catch(() => {
-        hasErrors = true;
-        log.error(`Error running "checkForAndPlaceOrder" action`);
-        return false;
-      });
-    log.debug(
-      `Result of "checkForAndPlaceOrder" action for block ${
-        block.number
-      }: ${_formatResult(result)}`
-    );
-  }
-
-  timer();
-
-  if (hasErrors) {
-    throw new Error("Errors found in processing block");
-  }
-  return shouldProcessBlock;
 }
 
 /** Saves the last processed block so a restart begins at the following block. */
@@ -672,9 +642,14 @@ async function persistLastProcessedBlock(params: {
 }) {
   const { context, block, log } = params;
 
+  const previous = context.registry.lastProcessedBlock;
   context.registry.lastProcessedBlock = blockToRegistryBlock(block);
-
-  await context.registry.write();
+  try {
+    await context.registry.write();
+  } catch (error) {
+    context.registry.lastProcessedBlock = previous;
+    throw error;
+  }
   log.debug(`Block has been processed`);
 
   const chain = context.chainId.toString();
@@ -684,7 +659,7 @@ async function persistLastProcessedBlock(params: {
   return context.registry.lastProcessedBlock;
 }
 
-/** Processes the block and saves it as the last processed block even if registration or polling fails. */
+/** Saves a checkpoint after the registrations and poll results have been processed. */
 async function processBlockAndPersist(params: {
   context: ChainContext;
   block?: providers.Block;
@@ -700,20 +675,15 @@ async function processBlockAndPersist(params: {
 
   const _block = block || (await provider.getBlock(blockNumber));
 
-  try {
-    return await processBlockEvent(
-      context,
-      _block,
-      events,
-      currentBlock,
-      params.deadline
-    );
-  } catch (err) {
-    log.error(`Error processing block ${_block.number}`, err);
-    return false;
-  } finally {
-    await persistLastProcessedBlock({ context, block: _block, log });
-  }
+  const polled = await processBlockEvent(
+    context,
+    _block,
+    events,
+    currentBlock,
+    params.deadline
+  );
+  await persistLastProcessedBlock({ context, block: _block, log });
+  return polled;
 }
 
 /** Returns the selected owners' `ConditionalOrderCreated` logs with the emitting address and transaction hash intact. */
@@ -755,10 +725,6 @@ export async function pollContractForEvents(
       return false;
     }
   });
-}
-
-function _formatResult(result: boolean) {
-  return result ? "✅" : "❌";
 }
 
 function getProvider(rpcUrl: string): providers.Provider {

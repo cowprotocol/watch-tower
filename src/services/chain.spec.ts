@@ -168,7 +168,7 @@ it("checks owners after backfilling blocks 99 and 100 and replacing block 100", 
     const logs = jest
       .spyOn(provider, "getLogs")
       .mockResolvedValue([registration(100), registration(99)]);
-    // Without receipts, Watchtower saves block numbers without adding orders.
+    // Historical logs can arrive before receipts are available from the RPC.
     const receipt = jest.fn().mockResolvedValue(null);
     provider.getTransactionReceipt = receipt;
     const checkpoints: number[] = [];
@@ -197,7 +197,7 @@ it("checks owners after backfilling blocks 99 and 100 and replacing block 100", 
     void context.warmUp();
     await new Promise((resolve) => setImmediate(resolve));
     // Block 100 contains an event and ends the page, so Watchtower saves it twice.
-    expect(checkpoints).toEqual([99, 100, 100]);
+    expect(checkpoints).toEqual([98, 99, 100, 100]);
 
     // Both owners registered in the replacement block. Only the owner selected by `--only-owner` should appear in the registry.
     getBlock.mockResolvedValue(block(100, "new"));
@@ -210,7 +210,7 @@ it("checks owners after backfilling blocks 99 and 100 and replacing block 100", 
     expect(event).toBe("block");
     notify(100);
     await new Promise((resolve) => setImmediate(resolve));
-    expect(receipt).toHaveBeenCalledTimes(1);
+    expect(receipt).not.toHaveBeenCalled();
     expect([...registry.ownerOrders.keys()]).toEqual([utils.getAddress(owner)]);
     expect(registry.lastProcessedBlock.hash).toBe("new");
   } finally {
