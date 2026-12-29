@@ -20,6 +20,7 @@ function sizing(
     otherAdjustedCollateral = 0n,
     otherDebt = 0n,
     inactiveDebt = false,
+    fullRepaymentOnly = false,
   } = {}
 ) {
   const inputs = decodedQuoteInputs({
@@ -47,6 +48,10 @@ function sizing(
       collateralLiquidity,
       debtRoundingBuffer,
     },
+    v3Totals:
+      version === AaveVersion.V3
+        ? { otherAdjustedCollateral, otherDebt, fullRepaymentOnly }
+        : undefined,
     portfolio:
       version === AaveVersion.V4
         ? {
@@ -138,6 +143,11 @@ it.each([AaveVersion.V3, AaveVersion.V4])(
     expect(withApproval(25n)).toMatchObject({ code: capCode });
   }
 );
+
+it("counts other V3 collateral and debt when sizing a repayment", () => {
+  const totals = { otherAdjustedCollateral: 2n, otherDebt: 8n };
+  expect(sizing(AaveVersion.V3, totals).planRepayment()).toBe(15n);
+});
 
 it.each([AaveVersion.V3, AaveVersion.V4])(
   "accepts better prices and enforces the oracle floor on V%s",
@@ -242,4 +252,26 @@ it("requires a V4 repayment to reduce debt after rounding even if the refreshed 
   expect(() =>
     sizing(AaveVersion.V4, { ...refreshed, flashLiquidity: 1n }).planRepayment()
   ).toThrow(AaveInputIssue.UnreachableTarget);
+});
+
+it("only prices a full debt payoff when another collateral has zero LTV", () => {
+  const terms = { buyAmount: 80n, principal: 80n, sellAmount: 40n };
+  const limits = {
+    fullRepaymentOnly: true,
+    collateralFactorBps: 7000,
+    collateralDebitBuffer: 0,
+  };
+  const position = sizing(AaveVersion.V3, limits);
+  expect(position.planRepayment()).toBe(80n);
+  expect(() =>
+    sizing(AaveVersion.V3, { ...limits, flashLiquidity: 79n }).planRepayment()
+  ).toThrow(AaveInputIssue.UnreachableTarget);
+  expect(position.validateBuy(terms).ok).toBe(true);
+  expect(
+    position.validateBuy({ ...terms, principal: 79n, sellAmount: 39n }).ok
+  ).toBe(false);
+  expect(
+    position.findRepaymentForQuote({ bought: 80n, sold: 40n, fee: 0n })
+      ?.principal
+  ).toBe(80n);
 });

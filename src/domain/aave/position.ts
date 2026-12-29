@@ -51,7 +51,9 @@ export class AavePosition {
   /** Calculates the loan and sale limits from the borrower's balances, approval and available liquidity. */
   constructor(private readonly inputs: AaveQuoteInputs) {
     const { config, position, limits, portfolio } = inputs;
-    if (!limits || (limits.version === AaveVersion.V4 && !portfolio))
+    const totals =
+      limits?.version === AaveVersion.V4 ? portfolio : inputs.v3Totals;
+    if (!limits || !totals)
       throw new AaveInputError(AaveInputIssue.MissingLimits);
 
     this.collateral = {
@@ -72,8 +74,8 @@ export class AavePosition {
     this.target = config.targetHF.toBigInt();
     this.quoteTarget = this.target + QUOTE_TO_FILL_HF_MARGIN;
     this.collateralFactor = BigInt(position.collateralFactorBps);
-    this.otherDebt = portfolio?.otherDebt ?? 0n;
-    this.otherAdjustedCollateral = portfolio?.otherAdjustedCollateral ?? 0n;
+    this.otherDebt = totals.otherDebt;
+    this.otherAdjustedCollateral = totals.otherAdjustedCollateral;
     this.debtRoundingBuffer = limits.debtRoundingBuffer;
     this.collateralDebitBuffer = position.collateralDebitBuffer.toBigInt();
     this.flashLoanFeeBps = inputs.flashLoanFeeBps.toBigInt();
@@ -117,7 +119,7 @@ export class AavePosition {
     return this.otherAdjustedCollateral + (value * this.collateralFactor) / BPS;
   }
 
-  /** Returns the value of all debt left after the repayment, including debt in other V4 reserves. */
+  /** Returns the value of all debt left after the repayment, including debt in other reserves. */
   private remainingDebtValue(principal: bigint) {
     const { debt } = this;
     if (principal === debt.balance) return this.otherDebt;
@@ -141,6 +143,7 @@ export class AavePosition {
 
   /** Estimates the debt to repay after a withdrawal reduces the collateral balance by `debit` base units, including rounding. */
   private minimumPrincipal(debit: bigint) {
+    if (this.inputs.v3Totals?.fullRepaymentOnly) return this.debt.balance;
     const { debt } = this;
     // The remaining adjusted collateral divided by the target gives the most debt the borrower can keep.
     const allowedDebtValue = min(
@@ -206,6 +209,11 @@ export class AavePosition {
     if (adjustedCollateral >= this.target * debtValue && !refreshTriggered)
       throw new AaveInputError(AaveInputIssue.TargetAlreadyMet);
 
+    if (this.inputs.v3Totals?.fullRepaymentOnly) {
+      if (this.principalLimit < this.debt.balance)
+        throw new AaveInputError(AaveInputIssue.UnreachableTarget);
+      return this.debt.balance;
+    }
     // Even a position just below the refreshed target must be able to sell one collateral unit.
     const minDebit = 1n + this.collateralDebitBuffer;
     const { bought, sold } = this.oracleFloor;
@@ -308,7 +316,9 @@ export class AavePosition {
     if (
       principal <= 0n ||
       principal > this.principalLimit ||
-      (principal < this.debt.balance && principal <= this.debtRoundingBuffer)
+      (principal < this.debt.balance &&
+        (inputs.v3Totals?.fullRepaymentOnly ||
+          principal <= this.debtRoundingBuffer))
     )
       return quoteFailure(QuoteError.LOAN_UNAVAILABLE);
     if (sellAmount > this.saleLimit)

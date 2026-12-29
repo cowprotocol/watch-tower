@@ -49,6 +49,7 @@ const address = (value: number) =>
   ethers.utils.hexZeroPad(ethers.utils.hexlify(value), 20);
 const signedCode = "0x6000";
 const BLOCK = 123;
+const { parseEther } = ethers.utils;
 
 /** Creates a test reader for V3 or V4 with a mock provider that checks the block on every contract call. */
 function marketReader(
@@ -57,6 +58,7 @@ function marketReader(
     reserveCount = 3,
     collateralSupply = 63,
     flashLoans = true,
+    userConfiguration = 2,
     secondaryActive = true,
     premium = 0,
   } = {}
@@ -137,6 +139,17 @@ function marketReader(
     const collateralAToken = address(11);
     serve(collateralAToken, token, { totalSupply: () => [collateralSupply] });
     serve(market, pool, {
+      getUserAccountData: () => [
+        0,
+        userConfiguration === 2 ? 12_000_000_000 : 9_200_000_000,
+        0,
+        0,
+        0,
+        parseEther("1"),
+      ],
+      getUserConfiguration: () => [{ data: userConfiguration }],
+      getReserveAddressById: ([id]) => [id === 0 ? sell : address(12)],
+      getConfiguration: ([asset]) => [{ data: asset === sell ? 8000 : 0 }],
       getReserveAToken: () => [collateralAToken],
       getVirtualUnderlyingBalance: () => [51],
       getReserveNormalizedVariableDebt: () => [12n * 10n ** 26n],
@@ -177,7 +190,10 @@ function marketReader(
       getAssetLiquidity: () => [46],
       getSpokeConfig: () => [[0, 0, 0, secondaryActive, false]],
     });
-    serve(debtHub, hub, { previewRestoreByShares: () => [3] });
+    serve(debtHub, hub, {
+      previewRestoreByShares: () => [3],
+      getSpokeConfig: () => [[0, 0, 0, true, false]],
+    });
   }
 
   // This market call should start alongside the lender's getConfiguration call.
@@ -195,6 +211,11 @@ function marketReader(
     const { name, args } = contract.abi.parseTransaction({
       data: String(tx.data),
     });
+    if (
+      !replied &&
+      (name === "collateralReserveId" || name === "debtReserveId")
+    )
+      checksBeforeFirstReply.add(name);
     if (!replied && (name === "getConfiguration" || name === marketCheck)) {
       checksBeforeFirstReply.add(name);
       // Give the other call a chance to start without relying on how fast the test machine is.
@@ -220,14 +241,32 @@ function marketReader(
 
 it("reads the loan limit from the lender and the withdrawal limit and debt index from the borrower's V3 Pool", async () => {
   const reader = marketReader(AaveVersion.V3);
-  expect((await reader.load()).limits).toMatchObject({
+  const inputs = await reader.load();
+  expect(inputs.v3Totals).toEqual({
+    otherAdjustedCollateral: 1_920_000_000n,
+    otherDebt: 2_800_000_000n,
+  });
+  expect(inputs.limits).toMatchObject({
     flashLiquidity: 63n,
     collateralLiquidity: 51n,
     debtRoundingBuffer: 2n,
   });
-  expect(reader.code).toHaveBeenCalledWith(address(4), BLOCK);
   expect(reader.checksBeforeFirstReply.size).toBe(2);
+  expect(reader.code).toHaveBeenCalledWith(address(4), BLOCK);
 });
+
+it.each([
+  [0b1110, true],
+  [0b1111, false],
+] as const)(
+  "checks whether repaying the selected debt clears the borrowing flags for bitmap %i",
+  async (userConfiguration, clearsDebt) => {
+    const reader = marketReader(AaveVersion.V3, { userConfiguration });
+    const inputs = await reader.load();
+    expect(inputs.limits?.collateralLiquidity).toBe(clearsDebt ? 51n : 0n);
+    expect(Boolean(inputs.v3Totals?.fullRepaymentOnly)).toBe(clearsDebt);
+  }
+);
 
 it("keeps V3 withdrawals available when the lender disables flash loans", async () => {
   const reader = marketReader(AaveVersion.V3, { flashLoans: false });
@@ -248,8 +287,15 @@ it("caps each V3 withdrawal and flash loan at its own aToken supply", async () =
 it("values all V4 positions with refreshed collateral factors and reads each selected asset's Hub", async () => {
   const reader = marketReader(AaveVersion.V4);
   const inputs = await reader.load();
-  expect(reader.checksBeforeFirstReply.size).toBe(2);
   // Each base unit is worth 300 / 100 = 3. Collateral rounds down from 101 × 3 × 75% to 227. Debt is 29 × 3 = 87.
+  expect(reader.checksBeforeFirstReply).toEqual(
+    new Set([
+      "collateralReserveId",
+      "debtReserveId",
+      "getReserveCount",
+      "getConfiguration",
+    ])
+  );
   expect(inputs.portfolio).toEqual({
     collateralReserveId: "0",
     debtReserveId: "1",
