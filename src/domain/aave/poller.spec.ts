@@ -1116,12 +1116,41 @@ it("replays ordinary orders but applies a dropped edit before polling Aave", asy
 
 it("polls once when Aave is enabled and the registry is already up to date", async () => {
   const f = await fixture();
-  const latest = { number: 100, timestamp: now, hash: id("block") };
+  const latest = { number: 101, timestamp: now, hash: id("block") };
+  await f.register(protector, handler, "edit");
   f.context.registry.lastProcessedBlock = latest;
-  jest
+  const head = jest
     .spyOn(f.context.provider, "getBlock")
     .mockResolvedValue(latest as ethers.providers.Block);
   await ChainContext.prototype.warmUp.call(f.context, true);
+  expect(f.sendOrder).toHaveBeenCalledTimes(1);
+
+  const uid = f.rule().aave?.attempt?.uid;
+  await f.restart();
+  const { provider } = f.context;
+  f.context.contract = ComposableCoW__factory.connect(composableCow, provider);
+  head.mockResolvedValue({
+    ...latest,
+    hash: id("replacement"),
+  } as ethers.providers.Block);
+  const event = cow.encodeEventLog("ConditionalOrderCreated", [
+    protector,
+    [handler, ethers.constants.HashZero, "0x"],
+  ]);
+  jest
+    .spyOn(provider, "getLogs")
+    .mockResolvedValueOnce([
+      {
+        ...event,
+        address: composableCow,
+        blockNumber: 100,
+        transactionHash: id("registration"),
+      } as ethers.providers.Log,
+    ])
+    .mockResolvedValue([]);
+  await f.context.warmUp(true);
+  expect(f.rule().tx).toBe(id("registration"));
+  expect(f.rule().aave?.attempt?.uid).toBe(uid);
   expect(f.sendOrder).toHaveBeenCalledTimes(1);
 });
 
@@ -1361,6 +1390,7 @@ it("resumes the interrupted owner once, then gives the deferred owner a turn", a
       getBlock.mockResolvedValue({
         number,
         timestamp,
+        parentHash: number === 101 ? tip.hash : id(String(number - 1)),
         hash: id(String(number)),
       } as ethers.providers.Block);
       notify(number);

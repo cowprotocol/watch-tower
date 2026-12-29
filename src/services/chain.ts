@@ -272,6 +272,21 @@ export class ChainContext {
       () => provider.getBlock("latest"),
       "getBlock latest"
     );
+    if (
+      this.orderHandler?.poll &&
+      lastProcessedBlock &&
+      currentBlock.number >= lastProcessedBlock.number
+    ) {
+      const { number, hash } = lastProcessedBlock;
+      const canonical =
+        number === currentBlock.number
+          ? currentBlock
+          : await rpc(() => provider.getBlock(number), "check Aave checkpoint");
+      if (canonical.hash !== hash) {
+        await AaveRegistration.reconcile(this, currentBlock);
+        fromBlock = Math.min(fromBlock, currentBlock.number);
+      }
+    }
     metrics.blockHeightLatest
       .labels(chainId.toString())
       .set(currentBlock.number);
@@ -432,7 +447,9 @@ export class ChainContext {
           const _blockTime = block.timestamp - lastBlockReceived.timestamp;
           metrics.blockProducingRate.labels(chainId.toString()).set(_blockTime);
           const [fromBlock, toBlock] = getEventPollingRange(
-            lastBlockReceived.number,
+            reorg && this.orderHandler?.poll
+              ? lastBlockReceived.number - 1
+              : lastBlockReceived.number,
             block.number
           );
 
@@ -442,6 +459,13 @@ export class ChainContext {
             metrics.reorgDepth
               .labels(chainId.toString())
               .set(Math.max(lastBlockReceived.number - block.number + 1, 1));
+            if (this.orderHandler?.poll)
+              await AaveRegistration.reconcile(
+                this,
+                block,
+                deadline,
+                lastBlockReceived
+              );
           }
 
           // Bound the RPC call here rather than inside `pollContractForEvents`

@@ -60,6 +60,8 @@ export type AaveOrderAttempt =
 
 /** The repayment details Watchtower saves for one Protector's conditional order. */
 export type AaveRuleState = {
+  /** The registration was removed by a reorg but its signed order can still trade. */
+  orphaned?: true;
   /** The market address from the last position read for the current registration. */
   currentMarket?: string;
   /** Index where the next poll starts checking pairs. */
