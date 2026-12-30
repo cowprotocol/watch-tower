@@ -67,6 +67,27 @@
                 "codeHash": {
                   "type": "string",
                   "pattern": "^0x[0-9a-fA-F]{64}$"
+                },
+                "partiallyFillable": { "type": "boolean" },
+                "repayment": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "market",
+                    "collateralToken",
+                    "debtToken",
+                    "debtDecimals",
+                    "requestedPrincipal"
+                  ],
+                  "properties": {
+                    "market": { "$ref": "#/$defs/address" },
+                    "collateralToken": { "$ref": "#/$defs/address" },
+                    "debtToken": { "$ref": "#/$defs/address" },
+                    "debtDecimals": { "type": "integer", "minimum": 0, "maximum": 255 },
+                    "requestedPrincipal": { "$ref": "#/$defs/uintString" },
+                    "collateralReserveId": { "$ref": "#/$defs/uintString" },
+                    "debtReserveId": { "$ref": "#/$defs/uintString" }
+                  }
                 }
               }
             }
@@ -114,6 +135,8 @@
   "required": ["networks"],
   "additionalProperties": false,
   "$defs": {
+    "address": { "type": "string", "pattern": "^0x[0-9a-fA-F]{40}$" },
+    "uintString": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,77})$" },
     "filterAction": {
       "type": "string",
       "enum": ["ACCEPT", "DROP", "SKIP"]

@@ -95,8 +95,8 @@ export async function quoteAaveProtection(
   if (sizing.pairCannotReachTarget)
     return quoteFailure(QuoteError.PAIR_UNREACHABLE);
 
-  // The first estimate uses the oracle price and the borrower's discount limit. The Orderbook price may change how much we repay.
-  const principal = sizing.planRepayment();
+  const { requestedPrincipal } = inputs;
+  const principal = requestedPrincipal ?? sizing.planRepayment();
   const now = Math.floor(Date.now() / 1000);
   const request = {
     principal,
@@ -112,8 +112,8 @@ export async function quoteAaveProtection(
   };
   const budgetMs = Math.min(timeoutMs, AAVE_REQUEST_TIMEOUT_MS);
   const deadline = Date.now() + budgetMs;
-  // V4 reserves a third of the available time for a SELL quote if the BUY quotes fail.
-  const buyDeadline = inputs.portfolio
+  const allowSell = inputs.portfolio && requestedPrincipal === undefined;
+  const buyDeadline = allowSell
     ? deadline - Math.floor(budgetMs / SELL_FALLBACK_BUDGET_DIVISOR)
     : deadline;
 
@@ -123,7 +123,7 @@ export async function quoteAaveProtection(
     principal,
     buyDeadline
   ).catch(unavailablePair);
-  if (buyResult.ok || !inputs.portfolio) return buyResult;
+  if (buyResult.ok || !allowSell) return buyResult;
   const buyTimedOut = buyResult.code === QuoteError.QUOTE_TIMEOUT;
 
   // Keep the loan and its signed metadata in sync if a resized BUY timed out.
@@ -192,13 +192,18 @@ async function priceBuyWithOneResize(
       amount,
       deadline
     );
+    const sellAmount = sizing.sellAmount(swap.sold + swap.fee);
+    quote.order.sellAmount = sellAmount.toString();
     const checks = sizing.validateNewBuy({
       principal: amount,
       buyAmount: swap.bought,
-      sellAmount: swap.sold + swap.fee,
+      sellAmount,
     });
     return { swap, result: checks.ok ? { ...quote, ...checks } : checks };
   };
+
+  if (request.inputs.requestedPrincipal !== undefined)
+    return (await price(principal)).result;
 
   function refreshSize(
     swap: Parameters<AavePosition["findRepaymentForQuote"]>[0]
@@ -252,7 +257,7 @@ async function priceBuyWithOneResize(
   );
   if (optionalDeadline - now <= now - start) return result;
   deadline = optionalDeadline;
-  const cost = swap.sold + swap.fee;
+  const cost = BigInt(result.order.sellAmount);
   const saving = cost - resized.sellAmount;
   if (saving * BPS < cost * MIN_REQUOTE_SAVINGS_BPS) return result;
 
@@ -379,8 +384,7 @@ async function fetchProtectionQuote(
       buyAmount: buyAmount.toString(),
       feeAmount: "0",
       kind: OrderKind.BUY,
-      // The handler can still require the whole order to fill at once.
-      partiallyFillable: true,
+      partiallyFillable: inputs.partiallyFillable === true,
       sellTokenBalance: OrderBalance.ERC20,
       buyTokenBalance: OrderBalance.ERC20,
     } satisfies Order,

@@ -12,16 +12,19 @@ import { aaveRpc } from "./request";
 import { QuoteError, quoteFailure } from "./outcome";
 import type { quoteAaveProtection } from "./quote";
 
-/** The token addresses, amounts, appData hash and expiry the handler needs to build the order. */
 type ProtectionQuoteInput = Pick<
   Order,
-  "sellToken" | "buyToken" | "sellAmount" | "buyAmount" | "appData" | "validTo"
+  | "sellToken"
+  | "buyToken"
+  | "sellAmount"
+  | "buyAmount"
+  | "appData"
+  | "validTo"
+  | "partiallyFillable"
 >;
 
-// The Quote ABI comes from the first argument of AavePositionProtectionHandlerTest.testFuzz_buildsOrderFromQuote in composable-cow at ac2b7c7.
 const quoteType = ethers.utils.ParamType.from(quoteAbi);
 
-/** Encodes the six quote fields as one Solidity struct, matching abi.encode(quote). */
 export function encodeProtectionQuote(quote: ProtectionQuoteInput): string {
   return ethers.utils.defaultAbiCoder.encode([quoteType], [quote]);
 }
@@ -50,12 +53,7 @@ export async function prepareAaveOrder(
       )
   );
 
-  // The handler can allow partial fills or require a full fill. All other order fields must match.
-  const order = {
-    ...quote.order,
-    partiallyFillable: returnedOrder.partiallyFillable,
-  };
-
+  const { order } = quote;
   // The SDK uses strings for the order kind and balance modes. The contract returns their hashes.
   const expected = {
     ...order,

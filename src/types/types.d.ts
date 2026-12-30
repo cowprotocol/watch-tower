@@ -5,6 +5,8 @@
  * and run json-schema-to-typescript to regenerate this file.
  */
 
+export type Address = string;
+export type UintString = string;
 export type FilterAction = "ACCEPT" | "DROP" | "SKIP";
 
 export interface Config {
@@ -34,6 +36,16 @@ export interface Config {
       [k: string]: {
         version: 3 | 4;
         codeHash: string;
+        partiallyFillable?: boolean;
+        repayment?: {
+          market: Address;
+          collateralToken: Address;
+          debtToken: Address;
+          debtDecimals: number;
+          requestedPrincipal: UintString;
+          collateralReserveId?: UintString;
+          debtReserveId?: UintString;
+        };
       };
     };
     filterPolicy: {

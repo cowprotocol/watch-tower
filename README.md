@@ -31,7 +31,7 @@ Allowlist the Protector **before the borrower registers**. Watchtower skips regi
 
 Watchtower first checks whether it already submitted a repayment for this conditional order. If protection is needed and there's no saved order to track, it asks the Orderbook how much collateral the repayment will cost. A live poll checks for competing orders before submitting the signed repayment. A dry run skips tracking and stops after verifying the signed order.
 
-The handler decides whether a repayment can trade in parts. After a restart, Watchtower checks the saved order ID for fills. If a partial fill raises the health factor above the trigger, the remainder can trade if protection triggers again before expiry.
+Watchtower aims for the target. For an exact BUY, set `repayment.requestedPrincipal` in debt token base units for one pair (include both reserve IDs on V4). By default each fill must improve health and may finish below target. Set `partiallyFillable` to `false` in `aaveDeployments` to require one fill that reaches target. After a restart, Watchtower checks the saved order ID for fills.
 
 `aavePollingConcurrency` sets the maximum number of owners Watchtower can poll together. It defaults to one. Only owners whose orders all use the Aave handler can run together. Watchtower checks each owner's orders in sequence.
 

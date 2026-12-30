@@ -34,9 +34,8 @@ export function readAaveConfig({
     throw new Error("Aave protection requires an explicit protector owner");
 
   const deployments: Record<string, AaveDeployment> = {};
-  for (const [owner, { version, codeHash }] of Object.entries(
-    aaveDeployments
-  )) {
+  for (const [owner, deployment] of Object.entries(aaveDeployments)) {
+    const { version, codeHash, repayment } = deployment;
     // Lowercase keys let us catch duplicate addresses written with different capitalization.
     const address = utils.getAddress(owner).toLowerCase();
     if (
@@ -46,7 +45,13 @@ export function readAaveConfig({
       !utils.isHexString(codeHash, 32)
     )
       throw new Error("Invalid or duplicate Aave deployment");
-    deployments[address] = { version, codeHash: codeHash.toLowerCase() };
+    if (repayment) {
+      const ids = [repayment.collateralReserveId, repayment.debtReserveId];
+      const required = version === AaveVersion.V4 ? 2 : 0;
+      if (ids.filter((id) => id !== undefined).length !== required)
+        throw new Error("Provide both repayment reserve IDs for V4 only");
+    }
+    deployments[address] = { ...deployment, codeHash: codeHash.toLowerCase() };
   }
 
   return { handler, deployments, concurrency };

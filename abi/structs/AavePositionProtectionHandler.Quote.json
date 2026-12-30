@@ -32,6 +32,11 @@
       "name": "validTo",
       "type": "uint32",
       "internalType": "uint32"
+    },
+    {
+      "name": "partiallyFillable",
+      "type": "bool",
+      "internalType": "bool"
     }
   ]
 }
