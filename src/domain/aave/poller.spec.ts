@@ -1,3 +1,5 @@
+import quoteAbi from "../../../abi/structs/AavePositionProtectionHandler.Quote.json";
+import type { AaveDeployment } from "./market";
 import { buyBook } from "./fixtures/orderbook";
 import { apiError } from "../orderbook/fixtures/error";
 import * as protection from "./poller";
@@ -73,8 +75,9 @@ async function fixture({
   v4 = false,
   /** Whether the poll stops after verifying the order. */
   dryRun = false,
-  /** Whether the mock handler allows the order to fill in parts. */
-  partiallyFillable = true,
+  partiallyFillable = undefined as boolean | undefined,
+  repayment = undefined as AaveDeployment["repayment"],
+  flashLiquidity = parseEther("1000").toString(),
   /** WebSocket tests use the mock provider directly. HTTP tests also exercise batching. */
   url = "wss://rpc.invalid",
 } = {}) {
@@ -159,8 +162,11 @@ async function fixture({
       "getReserveAToken(address)": () => encode("address", address(8)),
       "balanceOf(address)": cash,
       "totalSupply()": cash,
-      "getVirtualUnderlyingBalance(address)": () =>
-        encode("uint128", parseEther("1000")),
+      "getVirtualUnderlyingBalance(address)": (data: string) =>
+        encode(
+          "uint128",
+          data.endsWith(buyToken.slice(2)) ? flashLiquidity : parseEther("1000")
+        ),
       "getReserveNormalizedVariableDebt(address)": () =>
         encode("uint256", 10n ** 27n),
       "isValidSignature(bytes32,bytes)": () => encode("bytes4", "0x1626ba7e"),
@@ -183,19 +189,10 @@ async function fixture({
   /** Builds a BUY order from the quote and returns it with a mock signature and the chosen fill mode. */
   const sign = jest.fn(
     async (owner: string, _params: unknown, data: string) => {
-      const [sellToken, buyToken, sellAmount, buyAmount, appData, validTo] =
-        defaultAbiCoder.decode(
-          ["address", "address", "uint256", "uint256", "bytes32", "uint32"],
-          data
-        );
-      const trade = {
-        sellToken,
-        buyToken,
-        sellAmount,
-        buyAmount,
-        appData,
-        validTo,
-      };
+      const [trade] = defaultAbiCoder.decode(
+        [ethers.utils.ParamType.from(quoteAbi)],
+        data
+      );
       return {
         signature: "0x1234",
         order: {
@@ -203,7 +200,6 @@ async function fixture({
           receiver: owner,
           feeAmount: 0,
           kind: id(OrderKind.BUY),
-          partiallyFillable,
           sellTokenBalance: id("erc20"),
           buyTokenBalance: id("erc20"),
         },
@@ -233,6 +229,8 @@ async function fixture({
       [protector]: {
         version: v4 ? AaveVersion.V4 : AaveVersion.V3,
         codeHash: ethers.utils.keccak256(code),
+        partiallyFillable,
+        repayment,
       },
     },
     watchdogTimeout: 60,
@@ -314,6 +312,45 @@ async function fixture({
     restart,
   };
 }
+
+const exact = {
+  market: pool,
+  collateralToken: sellToken,
+  debtToken: buyToken,
+  debtDecimals: 6,
+  requestedPrincipal: "10000000",
+};
+
+const limited = { repayment: exact, flashLiquidity: exact.requestedPrincipal };
+
+it("buys the exact principal plus premium only for the selected pair", async () => {
+  const f = await fixture(limited);
+  f.state.collaterals.unshift(alternate);
+  await f.poll();
+  expect(f.quotedTokens()).toEqual([sellToken]);
+  expect(f.sendOrder.mock.calls[0][0]).toMatchObject({
+    buyToken,
+    buyAmount: "10005000",
+    partiallyFillable: true,
+  });
+  expect(f.rule().aave?.attempt?.terms.principal).toBe(
+    exact.requestedPrincipal
+  );
+});
+
+it.each([
+  ["fill-or-kill below target", { ...limited, partiallyFillable: false }],
+  ["zero principal", { repayment: { ...exact, requestedPrincipal: "0" } }],
+  [
+    "principal above debt",
+    { repayment: { ...exact, requestedPrincipal: "150000001" } },
+  ],
+  ["wrong debt decimals", { repayment: { ...exact, debtDecimals: 18 } }],
+] as const)("rejects %s before pricing", async (_, options) => {
+  const f = await fixture(options);
+  await f.poll();
+  expect(f.getQuote).not.toHaveBeenCalled();
+});
 
 it("keeps the original provider for WebSockets and chains without Aave", async () => {
   const send = mockRpc(chainId);
@@ -434,6 +471,22 @@ it("retries the selected pair first when its preview times out", async () => {
   await f.poll(1);
   expect(f.quotedTokens()[0]).toBe(alternate);
   expect(f.sendOrder.mock.calls[0][0].sellToken).toBe(alternate);
+});
+
+it("retries an exact BUY with the full timeout after a restart", async () => {
+  const f = await fixture({ repayment: exact });
+  const requests = jest.spyOn(quote, "quoteAaveProtection");
+  f.state.collaterals.push(alternate);
+  f.getQuote.mockRejectedValueOnce(new TimeoutError("quote", 10_000));
+  await f.poll();
+  expect(f.quotedTokens()).toEqual([sellToken]);
+  expect(f.sendOrder).not.toHaveBeenCalled();
+
+  await f.restart();
+  await f.poll(1);
+  expect(f.quotedTokens()).toEqual([sellToken, sellToken]);
+  expect(requests.mock.calls[1][4]).toBe(15_000);
+  expect(f.sendOrder).toHaveBeenCalledTimes(1);
 });
 
 it("gives a timed-out pair the first quote after a restart", async () => {
@@ -601,7 +654,7 @@ it.each([false, true])("resends the same UID (partial %s)", async (partial) => {
     partial ? true : undefined
   );
   expect(original?.terms.partial !== undefined).toBe(partial);
-  expect(ethers.utils.hexDataLength(f.sign.mock.calls[0][2])).toBe(6 * 32);
+  expect(ethers.utils.hexDataLength(f.sign.mock.calls[0][2])).toBe(7 * 32);
   expect(original?.payload?.appData).toContain("aave-protection-poc");
 
   await f.restart();

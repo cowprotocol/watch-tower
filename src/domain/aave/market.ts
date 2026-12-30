@@ -2,6 +2,7 @@ import { abi as erc20Abi } from "@cowprotocol/contracts/lib/contracts/IERC20.jso
 import { BigNumber, Contract, ethers } from "ethers";
 import {
   type AavePositionProtector,
+  type ContextOptions,
   AaveV3PositionProtector__factory,
   AaveV4PositionProtector__factory,
   type AaveV3Pool,
@@ -21,7 +22,9 @@ const FLASH_LOANS_ENABLED = 1n << 63n;
 const RAY = 10n ** 27n;
 
 /** The Aave version and runtime bytecode hash the operator expects at this Protector address. */
-export type AaveDeployment = { version: AaveVersion; codeHash: string };
+export type AaveDeployment = NonNullable<
+  ContextOptions["aaveDeployments"]
+>[string];
 
 /** The borrower's protection terms, balances, prices and flash loan details returned by the Protector. */
 type ProtectorInputs = Awaited<
@@ -30,6 +33,8 @@ type ProtectorInputs = Awaited<
 
 /** Keep named fields from the decoded tuple, plus limits and balances for the selected pair. */
 export type AaveQuoteInputs = Omit<ProtectorInputs[number], keyof unknown[]> & {
+  partiallyFillable?: boolean;
+  requestedPrincipal?: bigint;
   v3Totals?: {
     fullRepaymentOnly?: boolean;
     otherAdjustedCollateral: bigint;
@@ -169,6 +174,8 @@ export async function readAavePairs(
   deadline = Date.now() + AAVE_REQUEST_TIMEOUT_MS
 ) {
   const version = await verifiedVersion(protector, blockTag, deployment);
+  const { repayment, partiallyFillable = true } = deployment ?? {};
+  const requestedPrincipal = repayment && BigInt(repayment.requestedPrincipal);
   const adapter =
     version === AaveVersion.V4
       ? AaveV4PositionProtector__factory
@@ -196,12 +203,26 @@ export async function readAavePairs(
       (collateralToken !== pair.collateralToken || debtToken !== pair.debtToken)
     )
       throw new AaveInputError(AaveInputIssue.ReservePairChanged);
+    const reserves = "collateralReserveId" in pair ? pair : undefined;
+    if (
+      repayment &&
+      (repayment.market.toLowerCase() !== inputs.config.market.toLowerCase() ||
+        repayment.collateralToken.toLowerCase() !==
+          collateralToken.toLowerCase() ||
+        repayment.debtToken.toLowerCase() !== debtToken.toLowerCase() ||
+        repayment.debtDecimals !== inputs.debtDecimals ||
+        repayment.collateralReserveId !==
+          reserves?.collateralReserveId.toString() ||
+        repayment.debtReserveId !== reserves?.debtReserveId.toString())
+    )
+      return inputs;
+
     shared ??= readMarket(protector, inputs, blockTag, version, until);
     return readLimits(
-      inputs,
+      { ...inputs, partiallyFillable, requestedPrincipal },
       await shared,
       until,
-      "collateralReserveId" in pair ? pair : undefined
+      reserves
     );
   }
   return { market: settings.market, expiry: settings.expiry, pairs, read };

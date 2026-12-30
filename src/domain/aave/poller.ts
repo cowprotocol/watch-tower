@@ -225,6 +225,8 @@ async function selectAaveRepayment(
           (budget < AAVE_REQUEST_TIMEOUT_MS && Date.now() < deadline))
       )
         retryPair ??= index;
+      if (inputs.requestedPrincipal !== undefined)
+        return unavailable(quote.reason, retryPair);
       reason = quote.reason;
     } catch (error) {
       if (
@@ -322,7 +324,6 @@ async function quoteAndSubmit(
   );
   if (!prepared.ok) return retry(prepared.reason);
 
-  // The handler decides whether partial fills are allowed. That choice affects the order ID and signature.
   const uid = poll.computeUid(prepared.order);
   const { payload } = prepared;
   const { validTo } = payload;

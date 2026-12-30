@@ -15,13 +15,14 @@ import { AavePosition, loanRepayment } from "./position";
 import { aaveRpc } from "./request";
 import { AaveVersion, type AaveOrderAttempt } from "./types";
 
-/** Returns true if the saved order still matches the position and would reach the target health factor within the borrower's limits. */
+/** Checks the signed terms against the current position. */
 export function savedTermsFit(
   inputs: AaveQuoteInputs,
   attempt: AaveOrderAttempt
 ) {
-  const { position, sellToken, buyToken, ...amounts } = attempt.terms;
+  const { position, sellToken, buyToken, partial, ...amounts } = attempt.terms;
   if (
+    (partial && !inputs.partiallyFillable) ||
     position.version !== inputs.limits?.version ||
     position.borrower !== inputs.limits?.borrower ||
     position.market !== inputs.config.market ||
@@ -43,13 +44,10 @@ export function savedTermsFit(
   const principal = BigInt(amounts.principal);
   const buyAmount = BigInt(amounts.buyAmount);
   const sellAmount = BigInt(amounts.sellAmount);
-  return (
-    principal > 0n &&
-    inputs.position.debt.gte(principal) &&
-    loanRepayment(principal, inputs.flashLoanFeeBps.toBigInt()) === buyAmount &&
-    new AavePosition(inputs).validateBuy({ principal, buyAmount, sellAmount })
-      .ok
-  );
+  if (loanRepayment(principal, inputs.flashLoanFeeBps.toBigInt()) !== buyAmount)
+    return false;
+  const signed = new AavePosition({ ...inputs, partiallyFillable: partial });
+  return signed.validateBuy({ principal, buyAmount, sellAmount }).ok;
 }
 
 /** Returns true if the request matches the saved order ID and terms and uses the Protector's current flash lender. */

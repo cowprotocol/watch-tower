@@ -72,7 +72,9 @@ export class AavePosition {
     // The most we can repay is the smaller of the outstanding debt and the lender's flash loan limit.
     this.principalLimit = min(this.debt.balance, limits.flashLiquidity);
     this.target = config.targetHF.toBigInt();
-    this.quoteTarget = this.target + QUOTE_TO_FILL_HF_MARGIN;
+    const requiredHF =
+      inputs.requestedPrincipal === undefined ? this.target : this.minimumHF;
+    this.quoteTarget = requiredHF + QUOTE_TO_FILL_HF_MARGIN;
     this.collateralFactor = BigInt(position.collateralFactorBps);
     this.otherDebt = totals.otherDebt;
     this.otherAdjustedCollateral = totals.otherAdjustedCollateral;
@@ -167,19 +169,40 @@ export class AavePosition {
     );
   }
 
-  /** Returns true if there is no debt to repay, no collateral to sell, or the largest loan would miss the target even with no sale. */
-  get pairCannotReachTarget() {
+  private canRepay(principal: bigint) {
+    const { requestedPrincipal } = this.inputs;
     return (
-      this.debt.balance === 0n ||
+      principal > 0n &&
+      principal <= this.principalLimit &&
+      (principal === this.debt.balance ||
+        (!this.inputs.v3Totals?.fullRepaymentOnly &&
+          principal > this.debtRoundingBuffer)) &&
+      (requestedPrincipal === undefined || principal === requestedPrincipal)
+    );
+  }
+
+  get pairCannotReachTarget() {
+    const principal = this.inputs.requestedPrincipal ?? this.principalLimit;
+    return (
+      !this.canRepay(principal) ||
       this.saleLimit === 0n ||
-      this.healthFactorAfterRepayment(0n, this.principalLimit) <
-        this.quoteTarget
+      this.healthFactorAfterRepayment(0n, principal) < this.quoteTarget
     );
   }
 
   /** Smallest loan whose rounded repayment covers the requested debt tokens. */
   private loanForBuy(buy: bigint) {
     return ((buy - 1n) * BPS) / (BPS + this.flashLoanFeeBps) + 1n;
+  }
+
+  private sellBuffer(limit: bigint) {
+    if (!this.inputs.partiallyFillable) return this.collateralDebitBuffer;
+    // Allow withdrawal and refund rounding on a 1 bp fill. Cap the extra cost at one part per million.
+    return min(2n * this.collateralDebitBuffer * BPS, limit / 1_000_000n);
+  }
+
+  sellAmount(spend: bigint) {
+    return spend + this.sellBuffer(spend);
   }
 
   /** Returns the most collateral the borrower can spend for the requested debt tokens at the lowest allowed price. */
@@ -191,7 +214,8 @@ export class AavePosition {
 
   /** Returns the most collateral a SELL quote can spend, including fees, within the borrower's price and withdrawal limits. */
   sellBudget(buy: bigint) {
-    return min(this.oracleSaleLimit(buy), this.saleLimit);
+    const limit = min(this.oracleSaleLimit(buy), this.saleLimit);
+    return limit - this.sellBuffer(limit);
   }
 
   /** Estimates the flash loan amount needed to reach the target health factor before we have an Orderbook quote. */
@@ -300,7 +324,14 @@ export class AavePosition {
     return { ok: true } as const;
   }
 
-  /** Reserve the quote-to-fill margin only for new orders. Saved orders use the borrower's target. */
+  // Aave requires HF >= 1 after withdrawal.
+  private get minimumHF() {
+    if (!this.inputs.partiallyFillable) return this.target;
+    const current = this.inputs.position.healthFactor.toBigInt();
+    return current < HEALTH_FACTOR_UNIT ? HEALTH_FACTOR_UNIT : current + 1n;
+  }
+
+  /** Reserve the quote-to-fill margin only for new orders. */
   validateNewBuy(terms: BuyTerms) {
     return this.validateBuy(terms, this.quoteTarget);
   }
@@ -308,18 +339,12 @@ export class AavePosition {
   /** Checks the BUY against the borrower's limits. Returns the projected health factor and collateral debit including rounding, or the reason the order fails. */
   validateBuy(
     { principal, buyAmount, sellAmount }: BuyTerms,
-    minimumHF = this.target
+    minimumHF = this.minimumHF
   ) {
     const { inputs } = this;
     const estimatedCollateralDebit = sellAmount + this.collateralDebitBuffer;
 
-    if (
-      principal <= 0n ||
-      principal > this.principalLimit ||
-      (principal < this.debt.balance &&
-        (inputs.v3Totals?.fullRepaymentOnly ||
-          principal <= this.debtRoundingBuffer))
-    )
+    if (!this.canRepay(principal))
       return quoteFailure(QuoteError.LOAN_UNAVAILABLE);
     if (sellAmount > this.saleLimit)
       return quoteFailure(
@@ -367,13 +392,16 @@ export class AavePosition {
       return quoteFailure(QuoteError.INSUFFICIENT_PROCEEDS);
 
     // A SELL can buy more than the lender needs. The BUY covers only the principal and loan fee.
-    const sellAmount = sellCostForBuy(buyAmount, swap);
+    const sellAmount = this.sellAmount(sellCostForBuy(buyAmount, swap));
     const checks = this.validateNewBuy({ principal, buyAmount, sellAmount });
     return checks.ok ? { ...checks, sellAmount } : checks;
   }
 
   /** Calculates the largest loan the available collateral can cover at the quoted rate after both fees. */
-  private affordablePrincipal(swap: QuotedSwap, budget = this.saleLimit) {
+  private affordablePrincipal(
+    swap: QuotedSwap,
+    budget = this.saleLimit - this.sellBuffer(this.saleLimit)
+  ) {
     const available = budget - swap.fee;
     if (available <= 0n) return 0n;
 
@@ -430,7 +458,7 @@ export class AavePosition {
     for (let step = 0; step <= 256 && principal <= limit; step++) {
       if (step === 256 && fixed) principal = min(limit, cover(fixed + 1n));
       const buyAmount = loanRepayment(principal, this.flashLoanFeeBps);
-      const sellAmount = sellCostForBuy(buyAmount, swap);
+      const sellAmount = this.sellAmount(sellCostForBuy(buyAmount, swap));
       const debit = sellAmount + this.collateralDebitBuffer;
       // Any larger loan spends at least this much. Skip only amounts that cannot cover this debit.
       const forPrice = remainder

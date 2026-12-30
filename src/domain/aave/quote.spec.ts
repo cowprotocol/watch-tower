@@ -45,6 +45,7 @@ function snapshot({ config, position, ...rest }: InputOverrides = {}) {
   });
   return {
     ...inputs,
+    partiallyFillable: true,
     v3Totals: { otherAdjustedCollateral: 0n, otherDebt: 0n },
     limits: {
       version: AaveVersion.V3,
@@ -133,7 +134,7 @@ it("buys the principal and premium by the borrower's earlier expiry", async () =
   expect(result.order).toMatchObject({
     receiver: protector,
     kind: OrderKind.BUY,
-    sellAmount: wei("0.029").toString(),
+    sellAmount: (wei("0.029") + 20_000n).toString(),
     buyAmount: repayment.toString(),
     feeAmount: "0",
     partiallyFillable: true,
@@ -150,7 +151,7 @@ it("buys the principal and premium by the borrower's earlier expiry", async () =
   const fresh = await price(timestamp + 1);
   if (!fresh.ok) throw Error(fresh.reason);
   expect(fresh.order.appData).not.toBe(result.order.appData);
-  expect(result.estimatedCollateralDebit).toBe(wei("0.029") + 1n);
+  expect(result.estimatedCollateralDebit).toBe(wei("0.029") + 20_001n);
   expect(result.projectedHealthFactor).toBeGreaterThanOrEqual(wei("1.20"));
 });
 
@@ -226,7 +227,7 @@ it.each(["unavailable", "outside tolerance", "exaggerated SELL"] as const)(
     });
     // Only the swap cost scales with the debt tokens we need. The fee stays fixed.
     expect(BigInt(result.order.sellAmount)).toBe(
-      (buy * (budget - fee) + proceeds - 1n) / proceeds + fee
+      (buy * (budget - fee) + proceeds - 1n) / proceeds + fee + 20_000n
     );
     checkTarget(result, inputs);
   }
@@ -352,7 +353,9 @@ it.each([
       principal
     );
     expect(result.order.buyAmount).toBe(repayment);
-    expect(result.estimatedCollateralDebit).toBe(cost(BigInt(repayment)) + 1n);
+    expect(result.estimatedCollateralDebit).toBe(
+      cost(BigInt(repayment)) + 20_001n
+    );
     expect(result.projectedHealthFactor).toBe(wei(hf));
   }
 );
@@ -439,6 +442,7 @@ it("encodes the handler quote in Solidity field order", () => {
     buyAmount: "31",
     appData: id("standard app data"),
     validTo: 99,
+    partiallyFillable: true,
   };
   // Fixed values in Solidity field order catch a change to the local Quote ABI.
   const words = [
@@ -448,6 +452,7 @@ it("encodes the handler quote in Solidity field order", () => {
     "1f",
     "6686a01a7a1921026ec957a6fab32a06ee282b64d5800d4b9d4d721b548ec748",
     "63",
+    "1",
   ];
   expect(encodeProtectionQuote(order)).toBe(
     "0x" + words.map((word) => word.padStart(64, "0")).join("")
@@ -748,7 +753,7 @@ it("resizes a successful quote at a 20% discount with fresh loan metadata", asyn
   expect(requestedPrincipals(api)).toEqual(["64409371", "26878919"]);
   expect(second.appDataHash).not.toBe(first.appDataHash);
   expect(result.order.appData).toBe(second.appDataHash);
-  expect(result.order.sellAmount).toBe("26892359000000000");
+  expect(result.order.sellAmount).toBe("26892359000020000");
 });
 
 it.each([
@@ -862,3 +867,41 @@ it.each([apiError(429), apiError(503, undefined, "30")])(
     expect(api.getQuote).toHaveBeenCalledTimes(2);
   }
 );
+
+it("rejects an overpriced exact V4 BUY without resizing or trying a SELL", async () => {
+  const api = buyBook(() => wei("0.011"));
+  const result = await quote(api, {
+    ...portfolio(),
+    requestedPrincipal: 10_000_000n,
+  });
+  expect(result).toMatchObject({ ok: false, code: QuoteError.BELOW_ORACLE });
+  expect(requestedPrincipals(api)).toEqual(["10000000"]);
+});
+
+it("leaves room for withdrawal and refund rounding on a partial debt BUY", async () => {
+  const inputs = portfolio({ position: { collateralDebitBuffer: 2 } });
+  const result = await quote(oracleBook(), {
+    ...inputs,
+    requestedPrincipal: 10_000_000n,
+  });
+  if (!result.ok) throw Error(result.reason);
+  const bought = BigInt(result.order.buyAmount);
+  const cap = BigInt(result.order.sellAmount);
+  expect(bought).toBe(10_005_000n);
+  for (const fill of [1_001n, 3_001_500n, 7_003_500n]) {
+    expect((cap * fill) / bought).toBeGreaterThanOrEqual(
+      fill * oracleRate + 4n
+    );
+  }
+  expect(cap - bought * oracleRate).toBeLessThanOrEqual(40_000n);
+});
+
+it("covers one withdrawal on a fill-or-kill BUY", async () => {
+  const { order } = await checkedQuote(oracleBook(), {
+    ...portfolio({ position: { collateralDebitBuffer: 2 } }),
+    partiallyFillable: false,
+  });
+  expect(BigInt(order.sellAmount)).toBe(
+    BigInt(order.buyAmount) * oracleRate + 2n
+  );
+});

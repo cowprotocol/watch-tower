@@ -43,12 +43,14 @@ const params = {
 };
 
 it.each([
-  [OrderBalance.ERC20, true],
-  [OrderBalance.ERC20, false],
-  [OrderBalance.INTERNAL, true],
+  [OrderBalance.ERC20, true, true],
+  [OrderBalance.ERC20, true, false],
+  [OrderBalance.ERC20, false, false],
+  [OrderBalance.ERC20, false, true],
+  [OrderBalance.INTERNAL, true, true],
 ] as const)(
-  "checks the signed order with %s balance and partial fills set to %s",
-  async (buyBalance, partiallyFillable) => {
+  "checks %s balance with split fills requested %s and returned %s",
+  async (buyBalance, requested, partiallyFillable) => {
     const sign = jest.fn().mockResolvedValue({
       signature: "0x12",
       order: {
@@ -68,7 +70,7 @@ it.each([
       contract,
       owner,
       params,
-      quote,
+      { ...quote, order: { ...order, partiallyFillable: requested } },
       20,
       Date.now() + 10_000
     );
@@ -76,8 +78,7 @@ it.each([
       blockTag: 20,
     });
 
-    // Partial fills are optional. The debt tokens must always go to the Protector's ERC-20 balance.
-    if (buyBalance !== OrderBalance.ERC20) {
+    if (buyBalance !== OrderBalance.ERC20 || partiallyFillable !== requested) {
       expect(result).toMatchObject({
         ok: false,
         code: QuoteError.INVALID_PREVIEW,
