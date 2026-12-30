@@ -10,8 +10,8 @@ import {
 } from "@cowprotocol/sdk-order-book";
 import { ethers } from "ethers";
 import type { AavePositionProtector } from "../../types";
-import { type AaveQuoteInputs } from "./market";
-import { AavePosition, loanRepayment } from "./position";
+import { tradeTokens, type AaveQuoteInputs } from "./market";
+import { AavePosition, leverageBuy, loanRepayment } from "./position";
 import { aaveRpc } from "./request";
 import { AaveVersion, type AaveOrderAttempt } from "./types";
 
@@ -21,13 +21,14 @@ export function savedTermsFit(
   attempt: AaveOrderAttempt
 ) {
   const { position, sellToken, buyToken, partial, ...amounts } = attempt.terms;
+  const tokens = tradeTokens(inputs);
   if (
     (partial && !inputs.partiallyFillable) ||
     position.version !== inputs.limits?.version ||
     position.borrower !== inputs.limits?.borrower ||
     position.market !== inputs.config.market ||
-    sellToken.toLowerCase() !== inputs.pair.collateralToken.toLowerCase() ||
-    buyToken.toLowerCase() !== inputs.pair.debtToken.toLowerCase() ||
+    sellToken.toLowerCase() !== tokens.sellToken.toLowerCase() ||
+    buyToken.toLowerCase() !== tokens.buyToken.toLowerCase() ||
     (inputs.config.expiry > 0 && attempt.validTo > inputs.config.expiry)
   )
     return false;
@@ -40,10 +41,11 @@ export function savedTermsFit(
   )
     return false;
 
-  // The signed buy amount must still equal the loan principal plus the lender's current fee.
   const principal = BigInt(amounts.principal);
   const buyAmount = BigInt(amounts.buyAmount);
   const sellAmount = BigInt(amounts.sellAmount);
+  if (inputs.leverage)
+    return leverageBuy(inputs, { principal, buyAmount, sellAmount }).ok;
   if (loanRepayment(principal, inputs.flashLoanFeeBps.toBigInt()) !== buyAmount)
     return false;
   const signed = new AavePosition({ ...inputs, partiallyFillable: partial });
@@ -68,7 +70,6 @@ export function matchesSavedOrder(
   )
     return false;
 
-  // The Protector must receive both the loan and the tokens bought to repay it.
   const loan = JSON.parse(payload.appData).metadata.flashloan;
   return (
     payload.from?.toLowerCase() === owner.toLowerCase() &&

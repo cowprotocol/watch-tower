@@ -15,9 +15,9 @@ import {
 import { ethers } from "ethers";
 
 import { TimeoutError, withTimeout } from "../../utils/timeout";
-import { needsQuote, type AaveQuoteInputs } from "./market";
+import { needsQuote, tradeTokens, type AaveQuoteInputs } from "./market";
 import { BPS } from "./math";
-import { AavePosition, loanRepayment } from "./position";
+import { AavePosition, leverageBuy, loanRepayment } from "./position";
 import {
   AaveInputError,
   AaveInputIssue,
@@ -77,7 +77,6 @@ function unavailablePair(error: unknown) {
   throw error;
 }
 
-/** Returns a quote for buying enough debt tokens to repay the flash loan and fee, or a reason the quote failed. */
 export async function quoteAaveProtection(
   api: Pick<OrderBookApi, "getQuote">,
   protector: string,
@@ -91,15 +90,8 @@ export async function quoteAaveProtection(
   if (inputs.limits.flashLiquidity <= 0n)
     return quoteFailure(QuoteError.LOAN_UNAVAILABLE);
 
-  const sizing = new AavePosition(inputs);
-  if (sizing.pairCannotReachTarget)
-    return quoteFailure(QuoteError.PAIR_UNREACHABLE);
-
-  const { requestedPrincipal } = inputs;
-  const principal = requestedPrincipal ?? sizing.planRepayment();
   const now = Math.floor(Date.now() / 1000);
-  const request = {
-    principal,
+  const common = {
     // Different blocks can share the borrower's expiry. Keep retries identical without delaying auction entry.
     validFrom: Math.min(blockTimestamp ?? now, now),
     api,
@@ -112,6 +104,29 @@ export async function quoteAaveProtection(
   };
   const budgetMs = Math.min(timeoutMs, AAVE_REQUEST_TIMEOUT_MS);
   const deadline = Date.now() + budgetMs;
+  if (!inputs.needsProtection) {
+    const plan = leverageBuy(inputs);
+    if (!plan.ok) return plan;
+    try {
+      const { swap, ...quote } = await fetchProtectionQuote(
+        { ...common, collateralBuy: plan.buyAmount },
+        plan.principal,
+        deadline
+      );
+      if (swap.sold + swap.fee > plan.principal)
+        return quoteFailure(QuoteError.PAIR_UNREACHABLE);
+      quote.order.sellAmount = plan.principal.toString();
+      return { ...quote, ...plan };
+    } catch (error) {
+      return unavailablePair(error);
+    }
+  }
+  const sizing = new AavePosition(inputs);
+  if (sizing.pairCannotReachTarget)
+    return quoteFailure(QuoteError.PAIR_UNREACHABLE);
+  const { requestedPrincipal } = inputs;
+  const principal = requestedPrincipal ?? sizing.planRepayment();
+  const request = { ...common, principal };
   const allowSell = inputs.portfolio && requestedPrincipal === undefined;
   const buyDeadline = allowSell
     ? deadline - Math.floor(budgetMs / SELL_FALLBACK_BUDGET_DIVISOR)
@@ -167,9 +182,8 @@ export async function quoteAaveProtection(
   }
 }
 
-/** The Orderbook client, Protector address, position data and expiry shared by all quotes for this repayment. */
 type PricingRequest = {
-  principal: bigint;
+  collateralBuy?: bigint;
   validFrom: number;
   api: Pick<OrderBookApi, "getQuote">;
   protector: string;
@@ -179,7 +193,7 @@ type PricingRequest = {
 
 /** Checks a BUY quote and tries one other loan amount if the price suggests it could meet the borrower's limits. */
 async function priceBuyWithOneResize(
-  request: PricingRequest,
+  request: PricingRequest & { principal: bigint },
   sizing: AavePosition,
   principal: bigint,
   deadline: number
@@ -276,14 +290,16 @@ async function priceBuyWithOneResize(
 
 /** Requests a BUY quote, or a SELL quote if sellBudget is set. Checks the reply and builds a proposed BUY order. */
 async function fetchProtectionQuote(
-  { api, protector, inputs, validTo, validFrom }: PricingRequest,
+  { api, protector, inputs, validTo, validFrom, collateralBuy }: PricingRequest,
   principal: bigint,
   deadline: number,
   sellBudget?: bigint
 ) {
   const { pair, flashLender } = inputs;
   const isBuy = sellBudget === undefined;
-  const buyAmount = loanRepayment(principal, inputs.flashLoanFeeBps.toBigInt());
+  const buyAmount =
+    collateralBuy ??
+    loanRepayment(principal, inputs.flashLoanFeeBps.toBigInt());
 
   // Every fill shares the same signed appData, so the hint covers the full loan.
   // The Protector caps each loan so the fill pays back both principal and premium.
@@ -304,8 +320,7 @@ async function fetchProtectionQuote(
   const appDataHash = ethers.utils.id(appData);
 
   const terms = {
-    sellToken: pair.collateralToken,
-    buyToken: pair.debtToken,
+    ...tradeTokens(inputs),
     receiver: protector,
     validTo,
   };
@@ -365,7 +380,7 @@ async function fetchProtectionQuote(
     sold: BigInt(quote.sellAmount),
     fee: BigInt(quote.feeAmount),
   };
-  // A BUY specifies how many debt tokens to receive. A SELL specifies how much collateral to spend, including the trading fee.
+  // A BUY specifies how many tokens to receive. A SELL specifies how much to spend, including the fee.
   const matchesAmount = isBuy
     ? swap.bought === buyAmount
     : swap.sold + swap.fee === sellBudget;
@@ -379,7 +394,6 @@ async function fetchProtectionQuote(
     order: {
       ...terms,
       appData: appDataHash,
-      // The trading fee is already in sellAmount, so feeAmount must be zero. The flash loan fee is in buyAmount.
       sellAmount: (swap.sold + swap.fee).toString(),
       buyAmount: buyAmount.toString(),
       feeAmount: "0",

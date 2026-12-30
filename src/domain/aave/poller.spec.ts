@@ -47,6 +47,7 @@ const other = address(9);
 const cow = ComposableCoW__factory.createInterface();
 const chainId = 8453;
 const now = 1_795_433_000;
+const high = parseEther("5");
 const code = "0x6000";
 const domain = {
   name: "Gnosis Protocol",
@@ -72,7 +73,7 @@ afterEach(async () => {
 /** Registers one Protector in LevelDB and mocks the contracts and Orderbook. The URL selects the same read path as a live poll. */
 async function fixture({
   /** V4 stores reserve IDs instead of token addresses. */
-  v4 = false,
+  v4 = false as boolean | "dual",
   /** Whether the poll stops after verifying the order. */
   dryRun = false,
   partiallyFillable = undefined as boolean | undefined,
@@ -81,6 +82,7 @@ async function fixture({
   /** WebSocket tests use the mock provider directly. HTTP tests also exercise batching. */
   url = "wss://rpc.invalid",
 } = {}) {
+  const dual = v4 === "dual";
   const clock = jest.spyOn(Date, "now").mockReturnValue(now * 1000);
   const provider = new ethers.providers.StaticJsonRpcProvider(
     undefined,
@@ -91,12 +93,16 @@ async function fixture({
   const state = {
     healthFactor: parseEther("1"),
     market: pool,
-    expiry: 0,
+    expiry: dual ? now + 900 : 0,
     otherMarket: pool,
     zeroLtv: false,
     collaterals: [sellToken],
     filled: 0n,
     allowance: parseEther("0.25"),
+    borrow: 500_000_000n,
+    price: 1000e8,
+    delay: 0,
+    trigger: high,
   };
   /** Encodes the Protector's current quote inputs. A health factor of 1.10 or lower triggers protection. */
   const input = (collateralToken: string, market: string) => {
@@ -128,6 +134,7 @@ async function fixture({
     ? AaveV4PositionProtector__factory
     : AaveV3PositionProtector__factory;
   const protectorAbi = adapter.createInterface();
+  const selector = (signature: string) => id(signature).slice(0, 10);
   const replies = new Map(
     Object.entries({
       "getConfig()": (_: string, market: string) =>
@@ -171,8 +178,36 @@ async function fixture({
         encode("uint256", 10n ** 27n),
       "isValidSignature(bytes32,bytes)": () => encode("bytes4", "0x1626ba7e"),
       "filledAmount(bytes)": () => encode("uint256", state.filled),
-    }).map(([signature, reply]) => [id(signature).slice(0, 10), reply] as const)
+    }).map(([signature, reply]) => [selector(signature), reply] as const)
   );
+  if (v4) mockV4Portfolio();
+  if (dual) {
+    const low = parseEther("1.1");
+    const target = parseEther("2");
+    const debt = 150_000_000;
+    const pair = [sellToken, buyToken];
+    const config = () => [pool, state.expiry, low, state.trigger, target, 300];
+    replies.set(selector("getConfig()"), () =>
+      defaultAbiCoder.encode(
+        ["uint256[6]", "uint256[2][]"],
+        [config(), [[1, 0]]]
+      )
+    );
+    replies.set(selector("quoteInputs()"), () => {
+      if (state.delay) clock.mockReturnValue(Date.now() + state.delay);
+      const hf = state.healthFactor;
+      const repay = hf.lte(low);
+      const balance = repay ? parseEther("0.178571428571428572") : 0;
+      const position = [debt, 8400, balance, hf, balance, 0];
+      const prices = [state.price, 18, 1e8, 6, pool, 5];
+      const row = [Number(repay), config(), pair, position, prices];
+      return encode("uint256[21][]", [row.flat()]);
+    });
+    replies.set(selector("leveragePosition(address,address,uint32)"), () => {
+      if (!state.borrow) throw Error("Borrow approval revoked");
+      return encode("uint256[3]", [debt, state.healthFactor, state.borrow]);
+    });
+  }
   jest.spyOn(provider, "getCode").mockResolvedValue(code);
   /** Returns the mock reply for the four-byte method selector. Throws if the selector is unknown. */
   const rpc: typeof provider.call = async (tx) => {
@@ -185,18 +220,24 @@ async function fixture({
   };
   const read = jest.spyOn(provider, "call").mockImplementation(rpc);
 
-  const { getQuote } = buyBook((buy) => buy * 1_000_000_000n + 1n);
+  const { getQuote } = buyBook((buy) =>
+    dual && state.healthFactor.gte(high)
+      ? buy / 1_000_000_000n
+      : buy * 1_000_000_000n + 1n
+  );
+  const quoteType = dual
+    ? "tuple(address sellToken,address buyToken,uint256 sellAmount,uint256 buyAmount,bytes32 appData,uint32 validTo)"
+    : ethers.utils.ParamType.from(quoteAbi);
   /** Builds a BUY order from the quote and returns it with a mock signature and the chosen fill mode. */
   const sign = jest.fn(
     async (owner: string, _params: unknown, data: string) => {
-      const [trade] = defaultAbiCoder.decode(
-        [ethers.utils.ParamType.from(quoteAbi)],
-        data
-      );
+      const [trade] = defaultAbiCoder.decode([quoteType], data);
       return {
         signature: "0x1234",
         order: {
           ...trade,
+          partiallyFillable:
+            trade.partiallyFillable ?? trade.sellToken === sellToken,
           receiver: owner,
           feeAmount: 0,
           kind: id(OrderKind.BUY),
@@ -719,20 +760,28 @@ it.each([false, true])("resends the same UID (partial %s)", async (partial) => {
   expect(f.sign).toHaveBeenCalledTimes(1);
 });
 
-it("finds the original V4 reserves after a restart and reordering", async () => {
-  const f = await fixture({ v4: true });
+function mockV4Portfolio() {
+  const liquidity = 900_000_000n;
+  const adjustedCollateral = 750n * 10n ** 8n;
   jest
     .spyOn(portfolio, "readV4Portfolio")
-    .mockResolvedValue(async ({ collateralReserveId, debtReserveId }) => ({
+    .mockResolvedValue(async (pair, allowance) => ({
+      leverage: allowance
+        ? { allowance, liquidity, adjustedCollateral, supplyBuffer: 2n }
+        : undefined,
       collateralLiquidity: 10n ** 18n,
       debtRoundingBuffer: 1n,
       portfolio: {
-        collateralReserveId: collateralReserveId.toString(),
-        debtReserveId: debtReserveId.toString(),
+        collateralReserveId: pair.collateralReserveId.toString(),
+        debtReserveId: pair.debtReserveId.toString(),
         otherAdjustedCollateral: 0n,
         otherDebt: 0n,
       },
     }));
+}
+
+it("finds the original V4 reserves after a restart and reordering", async () => {
+  const f = await fixture({ v4: true });
   f.sendOrder.mockRejectedValueOnce(Error("connection closed"));
   await f.poll();
   const uid = f.rule().aave?.attempt?.uid;
@@ -764,7 +813,9 @@ it("resumes at the next pair after an unfilled expiry and restart", async () => 
   f.state.collaterals.push(alternate);
   jest.spyOn(f.context.provider, "getLogs").mockResolvedValue([]);
   await f.poll();
+  f.read.mockClear();
   await f.poll(25);
+  expect(f.read).toHaveBeenCalledTimes(3);
   expect(f.sendOrder).toHaveBeenCalledTimes(1);
   await f.poll(26);
   await f.restart();
@@ -827,6 +878,18 @@ it("keeps the same partial BUY through a restart and a return to the trigger", a
   expect(f.sendOrder).toHaveBeenCalledTimes(2);
   expect(f.sendOrder.mock.calls[1][0].sellToken).toBe(alternate);
   expect(f.rule().aave?.attempt?.uid).not.toBe(parent?.uid);
+});
+
+it("checks a full BUY for settlement before resending after a lost reply", async () => {
+  const f = await fixture({ v4: "dual" });
+  f.state.healthFactor = high;
+  f.sendOrder.mockRejectedValueOnce(Error("lost reply"));
+  await f.poll();
+  f.state.filled = BigInt(f.sendOrder.mock.calls[0][0].buyAmount);
+  f.getOrder.mockRejectedValue(apiError(404));
+  await f.poll(1);
+  expect(f.sendOrder).toHaveBeenCalledTimes(1);
+  expect(f.rule().aave?.attempt).toBeUndefined();
 });
 
 it("recovers a BUY filled in one trade without submitting a second order", async () => {
@@ -1515,3 +1578,88 @@ it.each([false, true])(
     expect(write).toHaveBeenCalledTimes(writeFails ? 2 : 1);
   }
 );
+
+it.each([
+  [{ expiry: now + 60 }, 1],
+  [{ trigger: ethers.constants.Zero }, 2],
+  [{ price: 0 }, 2],
+  [{ delay: 16_000 }, 2],
+  [{ healthFactor: high.sub(1) }, 2],
+  [{ borrow: 0n }, 3],
+] as const)("skips leverage for %o after %i reads", async (settings, reads) => {
+  const f = await fixture({ v4: "dual" });
+  Object.assign(f.state, { healthFactor: high }, settings);
+  await f.poll();
+  expect(f.read).toHaveBeenCalledTimes(reads);
+  expect(f.getQuote).not.toHaveBeenCalled();
+});
+
+it("skips incompatible repayment settings before pricing", async () => {
+  const f = await fixture({
+    v4: "dual",
+    partiallyFillable: false,
+    repayment: { ...exact, collateralReserveId: "1", debtReserveId: "0" },
+  });
+  await f.poll();
+  f.state.healthFactor = high;
+  await f.poll(1);
+  expect(portfolio.readV4Portfolio).not.toHaveBeenCalled();
+  expect(f.getQuote).not.toHaveBeenCalled();
+});
+
+it("keeps partial repayments with leverage disabled", async () => {
+  const f = await fixture({ v4: "dual" });
+  f.state.trigger = ethers.constants.Zero;
+  f.state.expiry = now + 61;
+  await f.poll();
+  expect(f.sendOrder.mock.calls[0][0]).toMatchObject({
+    sellToken,
+    buyToken,
+    validTo: now + 61,
+    partiallyFillable: true,
+  });
+  expect(ethers.utils.hexDataLength(f.sign.mock.calls[0][2])).toBe(6 * 32);
+});
+
+it("rechecks HF, approval and price on retry and allows a new BUY after a fill", async () => {
+  const f = await fixture({ v4: "dual" });
+  f.state.healthFactor = high;
+  f.sendOrder.mockRejectedValueOnce(Error("connection closed"));
+  await f.poll();
+  const [order] = f.sendOrder.mock.calls[0];
+  expect(order).toMatchObject({
+    sellToken: buyToken,
+    buyToken: sellToken,
+    partiallyFillable: false,
+  });
+  expect(ethers.utils.hexDataLength(f.sign.mock.calls[0][2])).toBe(6 * 32);
+  const uid = f.rule().aave?.attempt?.uid;
+  await f.restart();
+  f.getOrder.mockRejectedValue(apiError(404));
+  const { borrow, price } = f.state;
+  f.state.healthFactor = parseEther("1");
+  await f.poll(1);
+  f.state.healthFactor = high;
+  f.state.borrow = BigInt(order.sellAmount);
+  await f.poll(2);
+  f.state.borrow = borrow;
+  f.state.price = price - 1;
+  await f.poll(3);
+  expect(f.sendOrder).toHaveBeenCalledTimes(1);
+  f.state.price = price;
+  await f.poll(4);
+  expect(f.sendOrder.mock.calls[1][0]).toEqual(order);
+  expect(f.rule().aave?.attempt?.uid).toBe(uid);
+
+  f.read.mockClear();
+  await f.poll(5);
+  expect(f.read).toHaveBeenCalledTimes(1);
+  f.state.filled = BigInt(order.buyAmount);
+  await f.poll(6);
+  expect(f.rule().aave?.attempt).toBeUndefined();
+  f.state.filled = 0n;
+  await f.poll(7);
+  expect(f.sendOrder).toHaveBeenCalledTimes(3);
+  expect(f.rule().aave?.attempt?.state).toBe(AttemptState.Accepted);
+  expect(f.rule().aave?.attempt?.uid).not.toBe(uid);
+});

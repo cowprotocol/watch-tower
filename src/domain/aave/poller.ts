@@ -10,7 +10,7 @@ import {
 import { getLogger, metrics, TimeoutError } from "../../utils";
 import { orderBookTime, retryAfterEpoch } from "../orderbook/recovery";
 import { readAavePairs, type AaveQuoteInputs } from "./market";
-import { retry, retryAt, stop, submitOrder } from "./orderAttempt";
+import { canPost, retry, retryAt, stop, submitOrder } from "./orderAttempt";
 import {
   AaveInputError,
   AaveInputIssue,
@@ -37,7 +37,7 @@ const pairIssues = new Set([
 
 type Pairs = Awaited<ReturnType<typeof readAavePairs>>;
 
-/** Checks a saved repayment or prepares a new one and returns when to poll again. Dry runs only preview new repayments. */
+/** Dry runs preview new orders without tracking or submitting them. */
 export async function pollAaveProtection(
   poll: HandlerPoll
 ): Promise<PollResultErrors> {
@@ -84,7 +84,7 @@ export async function pollAaveProtection(
       }
     }
 
-    const readPairs = async () => {
+    const readPairs = async (triggerOnly = false) => {
       const snapshot = await readPosition((provider, until) =>
         readAavePairs(
           protector.connect(provider),
@@ -99,11 +99,10 @@ export async function pollAaveProtection(
       return {
         ...snapshot,
         read: (index: number) =>
-          readPosition((_, until) => snapshot.read(index, until)),
+          readPosition((_, until) => snapshot.read(index, until, triggerOnly)),
       };
     };
 
-    // Tracking a saved order can resend it. Dry runs skip tracking and only preview a new repayment.
     const tracked = !context.dryRun && rule.aave?.attempt;
     if (
       !tracked &&
@@ -117,8 +116,9 @@ export async function pollAaveProtection(
     // An edit can move or remove a pair. Keep tracking the UID until it closes.
     const { position, sellToken, buyToken } = tracked.terms;
     // Config and pair reads each get up to 15 seconds within the same poll.
-    const loadInputs = async () => {
-      const { market, expiry, pairs, read } = await readPairs();
+    const readInputs = async () => {
+      const expired = blockTimestamp >= tracked.validTo;
+      const { market, expiry, pairs, read } = await readPairs(expired);
       if (market !== position.market || (expiry && expiry <= blockTimestamp))
         return;
       const index = pairs.findIndex((pair) =>
@@ -136,12 +136,9 @@ export async function pollAaveProtection(
         ? { ...inputs, nextPair: nextPairIndex(index, pairs.length) }
         : undefined;
     };
-    let snapshot: ReturnType<typeof loadInputs> | undefined;
-    const readInputs = () => (snapshot ??= loadInputs());
     const result = await trackOrder({ ...poll, readInputs }, quote);
-    // A partial fill can skip the quote read. An edited market still blocks competing orders.
+    // A registration edit can move a live order to another market.
     if (
-      !snapshot &&
       rule.aave?.attempt?.uid === tracked.uid &&
       !rule.aave.currentMarket &&
       rule.tx === registration &&
@@ -174,8 +171,8 @@ function nextPairIndex(index: number, count: number) {
   return count > 1 ? (index + 1) % count : undefined;
 }
 
-/** Returns the first viable repayment. Only a failure specific to this pair permits trying the next one. */
-async function selectAaveRepayment(
+/** Only a pair-specific failure permits trying the next pair. */
+async function selectAaveQuote(
   { pairs, read }: Pairs,
   deadline: number,
   nextPair: number | undefined,
@@ -197,8 +194,8 @@ async function selectAaveRepayment(
     const index = (start + checked) % pairs.length;
     try {
       const inputs = await read(index);
-      if (!inputs.needsProtection)
-        return unavailable("Aave position is outside its protection trigger");
+      if (!inputs.needsProtection && !inputs.leverage)
+        return unavailable("Aave position is outside its triggers");
       // A deferred pair gets the full request window on its next turn.
       const remaining = deadline - Date.now();
       const resumed = checked === 0 && nextPair !== undefined;
@@ -281,8 +278,13 @@ async function quoteAndSubmit(
   )
     return stop("Aave protection is inactive");
 
+  const maxExpiry = blockTimestamp + AAVE_ORDER_VALIDITY_SECONDS;
+  const orderExpiry = Math.min(snapshot.expiry || maxExpiry, maxExpiry);
+  if (!context.dryRun && !canPost(orderExpiry, blockTimestamp, deadline))
+    return retry("Too little time to submit an Aave order");
+
   const time = metrics.orderTimer(context.chainId);
-  const selected = await selectAaveRepayment(
+  const selected = await selectAaveQuote(
     snapshot,
     deadline,
     rule.aave?.nextPair,
@@ -292,7 +294,7 @@ async function quoteAndSubmit(
         quoteAaveProtection,
         context.orderBookApi,
         owner,
-        blockTimestamp + AAVE_ORDER_VALIDITY_SECONDS,
+        orderExpiry,
         inputs,
         budget,
         blockTimestamp
@@ -310,7 +312,7 @@ async function quoteAndSubmit(
     return retry(selected.reason);
   }
   const { inputs, limits, quote } = selected;
-  const { config, pair, portfolio } = inputs;
+  const { config, portfolio } = inputs;
 
   const prepared = await time(
     "preview",
@@ -320,7 +322,8 @@ async function quoteAndSubmit(
     rule.params,
     quote,
     blockNumber,
-    deadline
+    deadline,
+    config.leverageTriggerHF !== undefined
   );
   if (!prepared.ok) return retry(prepared.reason);
 
@@ -350,8 +353,8 @@ async function quoteAndSubmit(
     {
       uid,
       protector: owner,
-      sellToken: pair.collateralToken,
-      buyToken: pair.debtToken,
+      sellToken: payload.sellToken,
+      buyToken: payload.buyToken,
       pairsChecked: selected.checked,
       targetHealthFactor: String(config.targetHF),
       projectedHealthFactor: String(quote.projectedHealthFactor),
@@ -359,7 +362,6 @@ async function quoteAndSubmit(
       minimumBuyAmount: payload.buyAmount,
     }
   );
-  // A dry run reports the estimated repayment without saving or submitting the signed order.
   if (context.dryRun) return retryAt(validTo, "Aave dry run prepared an order");
 
   // The borrower can change the repayment terms without changing the conditional order ID.

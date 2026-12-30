@@ -2,6 +2,8 @@ import { abi as erc20Abi } from "@cowprotocol/contracts/lib/contracts/IERC20.jso
 import { BigNumber, Contract, ethers } from "ethers";
 import {
   type AavePositionProtector,
+  type AaveV3PositionProtector,
+  type AaveV4PositionProtector,
   type ContextOptions,
   AaveV3PositionProtector__factory,
   AaveV4PositionProtector__factory,
@@ -35,6 +37,13 @@ type ProtectorInputs = Awaited<
 export type AaveQuoteInputs = Omit<ProtectorInputs[number], keyof unknown[]> & {
   partiallyFillable?: boolean;
   requestedPrincipal?: bigint;
+  config: ProtectorInputs[number]["config"] & { leverageTriggerHF?: BigNumber };
+  leverage?: {
+    allowance: bigint;
+    liquidity: bigint;
+    adjustedCollateral: bigint;
+    supplyBuffer: bigint;
+  };
   v3Totals?: {
     fullRepaymentOnly?: boolean;
     otherAdjustedCollateral: bigint;
@@ -61,17 +70,30 @@ export type AaveQuoteInputs = Omit<ProtectorInputs[number], keyof unknown[]> & {
   };
 };
 
-/** Returns true when protection has triggered, a market is configured and the borrower has collateral to sell. */
-export function needsQuote({
-  needsProtection,
-  config,
-  position,
-}: Pick<AaveQuoteInputs, "needsProtection" | "config" | "position">) {
+export function needsQuote(inputs: AaveQuoteInputs) {
+  const { config, position } = inputs;
+  const high = config.leverageTriggerHF;
+  if (config.market === ethers.constants.AddressZero) return false;
+  if (inputs.needsProtection) return !position.collateralBalance.isZero();
   return (
-    needsProtection &&
-    config.market !== ethers.constants.AddressZero &&
-    !position.collateralBalance.isZero()
+    !!high &&
+    high.gt(config.targetHF) &&
+    position.healthFactor.gte(high) &&
+    config.expiry > 0 &&
+    !position.debt.isZero() &&
+    position.collateralFactorBps > 0 &&
+    !inputs.collateralOraclePrice.isZero() &&
+    !inputs.debtOraclePrice.isZero()
   );
+}
+
+export function tradeTokens({
+  pair: { collateralToken, debtToken },
+  leverage,
+}: AaveQuoteInputs) {
+  return leverage
+    ? { sellToken: debtToken, buyToken: collateralToken }
+    : { sellToken: collateralToken, buyToken: debtToken };
 }
 
 /** Returns the smallest of the V3 reserve's cash, virtual balance and aToken supply, in token base units. */
@@ -166,6 +188,27 @@ async function verifiedVersion(
   return deployment.version;
 }
 
+const configAbi = {
+  [AaveVersion.V3]: AaveV3PositionProtector__factory.createInterface(),
+  [AaveVersion.V4]: AaveV4PositionProtector__factory.createInterface(),
+};
+type Adapter = AaveV3PositionProtector | AaveV4PositionProtector;
+type Config = Awaited<ReturnType<Adapter["getConfig"]>>;
+
+const triggerConfig =
+  "tuple(address market, uint32 expiry, uint64 triggerHF, uint64 leverageTriggerHF, uint64 targetHF, uint16 maxOraclePriceDiscountBps)";
+const dualProtector = new ethers.utils.Interface([
+  "function leveragePosition(address sell, address buy, uint32 validTo) view returns (uint256 debt, uint256 hf, uint256 allowance)",
+  `function quoteInputs() view returns (tuple(
+    bool needsProtection, ${triggerConfig} config,
+    tuple(address collateralToken, address debtToken) pair,
+    tuple(uint256 debt, uint16 collateralFactorBps, uint256 allowance, uint256 healthFactor,
+          uint256 collateralBalance, uint256 collateralDebitBuffer) position,
+    uint256 collateralOraclePrice, uint8 collateralDecimals, uint256 debtOraclePrice,
+    uint8 debtDecimals, address flashLender, uint128 flashLoanFeeBps
+  )[])`,
+]);
+
 /** Read settings and native pairs once. Price each candidate at the same block. */
 export async function readAavePairs(
   protector: AavePositionProtector,
@@ -176,28 +219,45 @@ export async function readAavePairs(
   const version = await verifiedVersion(protector, blockTag, deployment);
   const { repayment, partiallyFillable = true } = deployment ?? {};
   const requestedPrincipal = repayment && BigInt(repayment.requestedPrincipal);
-  const adapter =
-    version === AaveVersion.V4
-      ? AaveV4PositionProtector__factory
-      : AaveV3PositionProtector__factory;
   checkDeadline(deadline);
-  const [settings, pairs] = await adapter
-    .connect(protector.address, protector.provider)
-    .getConfig({ blockTag });
+  const { address, provider } = protector;
+  const abi = configAbi[version];
+  const { outputs } = abi.getFunction("getConfig");
+  if (outputs?.length !== 2)
+    throw new AaveInputError(AaveInputIssue.UnverifiedDeployment);
+  const data = abi.encodeFunctionData("getConfig");
+  const encoded = await provider.call({ to: address, data }, blockTag);
+  // Each pair adds two words. The header has seven words or eight with leverage.
+  const dual =
+    ethers.utils.hexDataLength(encoded) % 64 === 0
+      ? new Contract(address, dualProtector, provider)
+      : undefined;
+  const decoded = ethers.utils.defaultAbiCoder.decode(
+    [dual ? triggerConfig : outputs[0], outputs[1]],
+    encoded
+  );
+  const settings: Config[0] = decoded[0];
+  const pairs: Config[1] = decoded[1];
   let quotes: Promise<ProtectorInputs> | undefined;
   let shared: ReturnType<typeof readMarket> | undefined;
   async function read(
     index: number,
-    until = deadline
+    until = deadline,
+    triggerOnly = false
   ): Promise<AaveQuoteInputs> {
     checkDeadline(until);
-    quotes ??= protector.quoteInputs({ blockTag });
-    const inputs = (await quotes)[index];
+    quotes ??= (dual ?? protector).quoteInputs({ blockTag });
+    const inputs = (await quotes)?.[index];
     const pair = pairs[index];
     if (!pair || !inputs)
       throw new AaveInputError(AaveInputIssue.ReservePairChanged);
     const { collateralToken, debtToken } = inputs.pair;
-    if (!needsQuote(inputs)) return inputs;
+    if (
+      triggerOnly ||
+      !needsQuote(inputs) ||
+      (dual && inputs.needsProtection && !partiallyFillable)
+    )
+      return inputs;
     if (
       "collateralToken" in pair &&
       (collateralToken !== pair.collateralToken || debtToken !== pair.debtToken)
@@ -206,7 +266,8 @@ export async function readAavePairs(
     const reserves = "collateralReserveId" in pair ? pair : undefined;
     if (
       repayment &&
-      (repayment.market.toLowerCase() !== inputs.config.market.toLowerCase() ||
+      (!inputs.needsProtection ||
+        repayment.market.toLowerCase() !== inputs.config.market.toLowerCase() ||
         repayment.collateralToken.toLowerCase() !==
           collateralToken.toLowerCase() ||
         repayment.debtToken.toLowerCase() !== debtToken.toLowerCase() ||
@@ -217,12 +278,36 @@ export async function readAavePairs(
     )
       return inputs;
 
+    let borrowAllowance: bigint | undefined;
+    if (!inputs.needsProtection) {
+      if (!dual || !reserves || pairs.length !== 1) return inputs;
+      checkDeadline(until);
+      const [debt, hf, allowance] = await dual.leveragePosition(
+        debtToken,
+        collateralToken,
+        settings.expiry,
+        { blockTag }
+      );
+      if (
+        !debt.eq(inputs.position.debt) ||
+        !hf.eq(inputs.position.healthFactor) ||
+        allowance.isZero() ||
+        allowance.eq(ethers.constants.MaxUint256)
+      )
+        return inputs;
+      borrowAllowance = allowance.toBigInt();
+    }
     shared ??= readMarket(protector, inputs, blockTag, version, until);
     return readLimits(
-      { ...inputs, partiallyFillable, requestedPrincipal },
+      {
+        ...inputs,
+        partiallyFillable: inputs.needsProtection && partiallyFillable,
+        requestedPrincipal,
+      },
       await shared,
       until,
-      reserves
+      reserves,
+      borrowAllowance
     );
   }
   return { market: settings.market, expiry: settings.expiry, pairs, read };
@@ -290,7 +375,8 @@ async function readLimits(
   inputs: AaveQuoteInputs,
   shared: Awaited<ReturnType<typeof readMarket>>,
   deadline: number,
-  pair?: { collateralReserveId: BigNumber; debtReserveId: BigNumber }
+  pair?: { collateralReserveId: BigNumber; debtReserveId: BigNumber },
+  borrowAllowance?: bigint
 ): Promise<AaveQuoteInputs> {
   const { version, borrower, lender } = shared;
   const { collateralToken, debtToken } = inputs.pair;
@@ -299,14 +385,19 @@ async function readLimits(
   checkDeadline(deadline);
   if (version === AaveVersion.V4) {
     if (!pair) throw new AaveInputError(AaveInputIssue.InvalidReserveIds);
-    const [flashLiquidity, { portfolio, ...limits }] = await Promise.all([
-      lender.flashLiquidity(debtToken, deadline),
-      shared.portfolio({ ...pair, collateralToken, debtToken }),
-    ]);
+    const [flashLiquidity, { portfolio, leverage, ...limits }] =
+      await Promise.all([
+        lender.flashLiquidity(debtToken, deadline),
+        shared.portfolio(
+          { ...pair, collateralToken, debtToken },
+          borrowAllowance
+        ),
+      ]);
     return {
       ...inputs,
       limits: { version, borrower, flashLiquidity, ...limits },
       portfolio,
+      leverage,
     };
   }
 

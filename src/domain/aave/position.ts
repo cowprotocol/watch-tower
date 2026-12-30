@@ -1,5 +1,5 @@
 import { MAX_UINT256, bpsToPercentage } from "@cowprotocol/cow-sdk";
-import { type AaveQuoteInputs } from "./market";
+import { needsQuote, type AaveQuoteInputs } from "./market";
 import { BPS, ceilDiv, min } from "./math";
 import {
   AaveInputError,
@@ -21,10 +21,86 @@ export function loanRepayment(principal: bigint, feeBps: bigint) {
   return principal + ceilDiv(principal * feeBps, BPS);
 }
 
-/** The debt to repay (`principal`), debt tokens to buy including the loan fee, and collateral to sell including the trading fee. */
 type BuyTerms = { principal: bigint; buyAmount: bigint; sellAmount: bigint };
 /** `bought` counts debt token base units. `sold` and `fee` count collateral token base units, and `sold` excludes the fee. */
 type QuotedSwap = { bought: bigint; sold: bigint; fee: bigint };
+
+/** Size the BUY at the maximum price, including the flash loan premium. */
+export function leverageBuy(inputs: AaveQuoteInputs, saved?: BuyTerms) {
+  const { config, position, limits, portfolio, leverage } = inputs;
+  const unavailable = quoteFailure(QuoteError.PAIR_UNREACHABLE);
+  if (
+    !leverage ||
+    !portfolio ||
+    limits?.version !== AaveVersion.V4 ||
+    inputs.needsProtection ||
+    inputs.partiallyFillable ||
+    portfolio.zeroRiskCover ||
+    !needsQuote(inputs)
+  )
+    return unavailable;
+
+  const collateralPrice = inputs.collateralOraclePrice.toBigInt();
+  const debtPrice = inputs.debtOraclePrice.toBigInt();
+  const factor = BigInt(position.collateralFactorBps);
+  const collateralUnit = 10n ** BigInt(inputs.collateralDecimals);
+  const debtUnit = 10n ** BigInt(inputs.debtDecimals);
+  const priceBps = BPS + BigInt(config.maxOraclePriceDiscountBps);
+  const premium = inputs.flashLoanFeeBps.toBigInt();
+  const start = position.healthFactor.toBigInt();
+  const target = config.targetHF.toBigInt();
+  const debt = position.debt.toBigInt() + limits.debtRoundingBuffer;
+  const debtValue = (extra: bigint) =>
+    portfolio.otherDebt + ceilDiv((debt + extra) * debtPrice, debtUnit);
+
+  const maxDebt = min(
+    leverage.allowance - limits.debtRoundingBuffer,
+    leverage.liquidity
+  );
+  let principal = saved?.principal;
+  if (principal === undefined) {
+    // Borrowing refreshes collateral factors. HF must fall below its original value.
+    const currentDebt = debtValue(0n);
+    const collateral = leverage.adjustedCollateral * HEALTH_FACTOR_UNIT;
+    const gap = min(start, collateral / currentDebt) - target;
+    if (gap <= 0n) return unavailable;
+    const aim = target + min(QUOTE_TO_FILL_HF_MARGIN, gap / 2n);
+    const room = collateral - aim * currentDebt;
+    const cost = aim - (factor * HEALTH_FACTOR_UNIT) / priceBps;
+    if (cost <= 0n) return unavailable;
+    const budget = min(maxDebt, (room * debtUnit) / (cost * debtPrice));
+    principal = min(limits.flashLiquidity, (budget * BPS) / (BPS + premium));
+  }
+  if (
+    principal <= 0n ||
+    principal > limits.flashLiquidity ||
+    (saved && saved.sellAmount !== principal)
+  )
+    return unavailable;
+  const repayment = loanRepayment(principal, premium);
+  if (repayment > maxDebt) return unavailable;
+
+  const minBuy = ceilDiv(
+    repayment * debtPrice * collateralUnit * BPS,
+    collateralPrice * debtUnit * priceBps
+  );
+  const buyAmount = saved?.buyAmount ?? minBuy + leverage.supplyBuffer;
+  const credit = buyAmount - leverage.supplyBuffer;
+  if (credit <= 0n || buyAmount < minBuy) return unavailable;
+  const added = (((credit * collateralPrice) / collateralUnit) * factor) / BPS;
+  const projectedHealthFactor =
+    ((leverage.adjustedCollateral + added) * HEALTH_FACTOR_UNIT) /
+    debtValue(repayment);
+  if (projectedHealthFactor < target || projectedHealthFactor >= start)
+    return unavailable;
+  return {
+    ok: true,
+    principal,
+    buyAmount,
+    projectedHealthFactor,
+    estimatedCollateralDebit: 0n,
+  } as const;
+}
 
 /** Estimates the collateral needed for the requested BUY at the quoted rate, including the fixed trading fee. */
 function sellCostForBuy(buy: bigint, swap: QuotedSwap) {
