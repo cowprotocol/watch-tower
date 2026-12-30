@@ -89,10 +89,10 @@ function matchesUid(expected: string, actual: unknown) {
 }
 
 /** Returns true if the poll has time left and the order has more than a minute before expiry. */
-function canPost(validTo: number, blockTimestamp: number, deadline: number) {
+export function canPost(validTo: number, blockTime: number, deadline: number) {
   return (
     remainingRequestTime(deadline, AAVE_REQUEST_TIMEOUT_MS) > 0 &&
-    validTo - orderBookTime(blockTimestamp) > MIN_ORDER_VALIDITY_SECONDS
+    validTo - orderBookTime(blockTime) > MIN_ORDER_VALIDITY_SECONDS
   );
 }
 

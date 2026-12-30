@@ -25,8 +25,19 @@ type ProtectionQuoteInput = Pick<
 
 const quoteType = ethers.utils.ParamType.from(quoteAbi);
 
-export function encodeProtectionQuote(quote: ProtectionQuoteInput): string {
-  return ethers.utils.defaultAbiCoder.encode([quoteType], [quote]);
+const pairQuote = ethers.utils.ParamType.from({
+  ...quoteAbi,
+  components: quoteAbi.components.slice(0, 6),
+});
+
+export function encodeProtectionQuote(
+  quote: ProtectionQuoteInput,
+  dual = false
+): string {
+  return ethers.utils.defaultAbiCoder.encode(
+    [dual ? pairQuote : quoteType],
+    [quote]
+  );
 }
 
 /** Checks the signed order from ComposableCoW against the quote. Returns the order and its Orderbook request on success. */
@@ -36,9 +47,10 @@ export async function prepareAaveOrder(
   params: ConditionalOrder["params"],
   quote: Extract<Awaited<ReturnType<typeof quoteAaveProtection>>, { ok: true }>,
   blockNumber: number,
-  deadline: number
+  deadline: number,
+  dual = false
 ) {
-  const offchainInput = encodeProtectionQuote(quote.order);
+  const offchainInput = encodeProtectionQuote(quote.order, dual);
   const { order: returnedOrder, signature } = await aaveRpc(
     deadline,
     "Aave signature preview",

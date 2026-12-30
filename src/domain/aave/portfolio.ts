@@ -37,7 +37,8 @@ async function pairLimits(
   config: ReservePair,
   values: ReserveValue[],
   totals: ReserveValue,
-  blockTag: number
+  blockTag: number,
+  borrowAllowance?: bigint
 ) {
   const { collateralReserveId: collateralId, debtReserveId: debtId } = config;
   const count = values.length;
@@ -55,21 +56,33 @@ async function pairLimits(
   )
     throw new AaveInputError(AaveInputIssue.ReservePairChanged);
 
-  // The collateral and debt reserves can use different Hubs.
-  const [liquidity, rounding] = await Promise.all([
-    (supply.liquidity ??= AaveV4Hub__factory.connect(
-      collateral.hub,
-      provider
-    ).getAssetLiquidity(collateral.assetId, at)),
-    // Rounding can leave one debt share unpaid. The Hub gives its value in debt token units.
-    (loan.rounding ??= AaveV4Hub__factory.connect(
-      debt.hub,
-      provider
-    ).previewRestoreByShares(debt.assetId, 1, at)),
+  const collateralHub = AaveV4Hub__factory.connect(collateral.hub, provider);
+  const debtHub = AaveV4Hub__factory.connect(debt.hub, provider);
+  const buying = borrowAllowance !== undefined;
+  const [liquidity, rounding, creditBuffer] = await Promise.all([
+    buying
+      ? debtHub.getAssetLiquidity(debt.assetId, at)
+      : (supply.liquidity ??= collateralHub.getAssetLiquidity(
+          collateral.assetId,
+          at
+        )),
+    (loan.rounding ??= debtHub.previewRestoreByShares(debt.assetId, 1, at)),
+    buying
+      ? collateralHub.previewAddByShares(collateral.assetId, 1, at)
+      : undefined,
   ]);
 
   return {
-    collateralLiquidity: liquidity.toBigInt(),
+    ...(buying &&
+      creditBuffer && {
+        leverage: {
+          allowance: borrowAllowance,
+          liquidity: liquidity.toBigInt(),
+          adjustedCollateral: totals.adjustedCollateral,
+          supplyBuffer: creditBuffer.toBigInt(),
+        },
+      }),
+    collateralLiquidity: buying ? 0n : liquidity.toBigInt(),
     debtRoundingBuffer: rounding.toBigInt(),
     portfolio: {
       collateralReserveId: collateralId.toString(),
@@ -201,6 +214,6 @@ export async function readV4Portfolio(
       throw new AaveInputError(AaveInputIssue.InactiveDebtSpoke);
   }
 
-  return (pair: ReservePair) =>
-    pairLimits(spoke, pair, values, totals, blockTag);
+  return (pair: ReservePair, borrowAllowance?: bigint) =>
+    pairLimits(spoke, pair, values, totals, blockTag, borrowAllowance);
 }

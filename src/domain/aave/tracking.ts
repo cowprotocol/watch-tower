@@ -30,7 +30,6 @@ export type TrackingContext = {
   deadline: number;
   computeUid: (order: Order) => string;
   metricLabels: string[];
-  /** Reads the borrower's position before a resend, while an order is open or after it expires without a trade. */
   readInputs: () => Promise<TrackedInputs | undefined>;
 };
 
@@ -45,24 +44,23 @@ export async function trackOrder(
   const previous = state.attempt;
   const registration = rule.tx;
 
-  // A lost reply can hide a partial fill. We need the amount already bought before deciding whether to resend.
-  const progress = previous.terms.partial
-    ? await readRepaymentFill(poll, previous)
-    : undefined;
-  if (previous.terms.partial && !progress)
+  // A 404 after a lost reply does not rule out a fill.
+  const progress = await readRepaymentFill(poll, previous);
+  if (!progress)
     return retry("Checking the next page of Aave settlement history");
-  if (progress && (!progress.filled.isZero() || progress.invalidated)) {
-    // A fill above the signed amount is unexpected. The next poll checks the same ID again.
-    if (progress.filled.gt(previous.terms.buyAmount))
+  const { filled, invalidated } = progress;
+  if (!filled.isZero() || invalidated) {
+    const { buyAmount, sellAmount, partial } = previous.terms;
+    if (!partial && !filled.isZero() && !filled.eq(buyAmount))
+      return retry("Aave settlement amount differs from the saved full BUY");
+    if (filled.gt(buyAmount))
       return retry("Aave settlement exceeds the signed BUY");
 
     if (
-      !progress.invalidated &&
-      BigNumber.from(previous.terms.buyAmount)
-        .sub(progress.filled)
-        .mul(previous.terms.sellAmount)
-        .gte(previous.terms.buyAmount) &&
-      blockTimestamp < previous.validTo
+      partial &&
+      !invalidated &&
+      blockTimestamp < previous.validTo &&
+      BigNumber.from(buyAmount).sub(filled).mul(sellAmount).gte(buyAmount)
     ) {
       // The trade confirms submission. The rest can still fill under the same ID, so we no longer need the signature.
       recordOutcome(state, previous, AttemptState.Accepted, poll.metricLabels);
@@ -70,15 +68,18 @@ export async function trackOrder(
     }
     delete state.attempt;
     delete state.previousMiss;
-    return retry(`Aave order ${previous.uid} closed. Check the config again.`);
+    const status = invalidated ? "invalidated" : partial ? "closed" : "filled";
+    return retry(
+      `Aave order ${previous.uid} ${status}. Check the config again.`
+    );
   }
 
   const result =
     previous.state === AttemptState.Accepted
       ? undefined
       : await checkOrderbook(poll, previous);
-  // After expiry we check Settlement for trades even if the Orderbook never confirmed submission.
   const tracked = state.attempt;
+  if (!tracked) return result ?? retry("The Aave attempt was cleared");
   if (
     tracked.state !== AttemptState.Accepted &&
     result &&
@@ -86,38 +87,9 @@ export async function trackOrder(
       (state.retryAfter ?? 0) > blockTimestamp)
   )
     return result;
-  const evidence = progress ?? (await readRepaymentFill(poll, tracked));
-  if (!evidence)
-    return retry("Checking the next page of Aave settlement history");
 
-  const filled = !evidence.filled.isZero();
-  if (filled || evidence.invalidated) {
-    // A full fill must buy exactly the signed amount of debt tokens.
-    if (filled && !evidence.filled.eq(tracked.terms.buyAmount))
-      return retry("Aave settlement amount differs from the saved full BUY");
-
-    delete state.attempt;
-    delete state.previousMiss;
-    return retry(
-      `Aave order ${tracked.uid} ${
-        filled ? "filled" : "invalidated"
-      }. Check the config again.`
-    );
-  }
-
-  // The borrower's health factor can fall below the trigger again before the order expires.
-  if (blockTimestamp < tracked.validTo) {
-    const inputs = await poll.readInputs();
-    if (!inputs?.needsProtection || !inputs.limits)
-      return retry(
-        "The accepted order cannot execute with the current position, trigger or permissions."
-      );
-    if (!savedTermsFit(inputs, tracked))
-      return retry(
-        "The accepted order no longer meets the position target or trade limits. Waiting for the same UID to fill or expire."
-      );
+  if (blockTimestamp < tracked.validTo)
     return retry(`Tracking accepted Aave order ${tracked.uid}`);
-  }
 
   const inputs =
     tracked.state === AttemptState.Accepted
@@ -181,8 +153,8 @@ function checkOrderbook(poll: TrackingContext, attempt: AaveOrderAttempt) {
     if (rule.tx !== registrationTx) return false;
     const inputs = await poll.readInputs();
     if (
-      !inputs?.needsProtection ||
-      !inputs.limits ||
+      !inputs?.limits ||
+      (!inputs.needsProtection && !inputs.leverage) ||
       !savedTermsFit(inputs, attempt) ||
       !matchesSavedOrder(owner, attempt, payload, inputs, poll.computeUid)
     )

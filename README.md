@@ -19,19 +19,19 @@ If running your own watch-tower instance, you will need the following:
 
 ### Aave protection
 
-The borrower sets two health factors. The first tells Watchtower when to repay debt. The second is the target after repayment. The borrower's Protector contract registers a conditional order with ComposableCoW.
+The borrower sets a repayment trigger and a target health factor. V4 also supports a leverage trigger for one pair. For example, Watchtower can repay at 1.2 or below and buy collateral at 5 or above, aiming for 2 either way.
 
 #### Enable Aave polling on one chain
 
-1. Set `aaveProtectionHandler` to the address of the contract that builds repayment orders.
+1. Set `aaveProtectionHandler` to the address of the contract that builds Aave orders.
 2. Select the **Protector contract address** with `--only-owner`. If you omit that flag, set `ACCEPT` for each Protector in `filterPolicy.owners`. The Protector owns the conditional order. The borrower owns the Aave position.
 3. Add each Protector address to `aaveDeployments`. Set `version` to 3 or 4 and `codeHash` to the Keccak-256 hash of the Protector's deployed runtime bytecode. Watchtower checks that hash before requesting a quote.
 
 Allowlist the Protector **before the borrower registers**. Watchtower skips registrations from owners outside the allowlist. Adding a Protector later does not replay blocks already saved in the registry. If Watchtower skipped a registration, the borrower needs to register again after the operator updates the allowlist.
 
-Watchtower first checks whether it already submitted a repayment for this conditional order. If protection is needed and there's no saved order to track, it asks the Orderbook how much collateral the repayment will cost. A live poll checks for competing orders before submitting the signed repayment. A dry run skips tracking and stops after verifying the signed order.
+Watchtower checks for competing orders, including after a restart. A dry run stops after verifying the signed order.
 
-Watchtower aims for the target. For an exact BUY, set `repayment.requestedPrincipal` in debt token base units for one pair (include both reserve IDs on V4). By default each fill must improve health and may finish below target. Set `partiallyFillable` to `false` in `aaveDeployments` to require one fill that reaches target. After a restart, Watchtower checks the saved order ID for fills.
+Setting `repayment.requestedPrincipal` limits polling to one exact repayment in debt token base units (include both reserve IDs on V4). Only the older handler can disable partial repayments with `partiallyFillable: false`. Leverage orders must fill in full and can repeat until expiry or cancellation while allowance remains.
 
 `aavePollingConcurrency` sets the maximum number of owners Watchtower can poll together. It defaults to one. Only owners whose orders all use the Aave handler can run together. Watchtower checks each owner's orders in sequence.
 

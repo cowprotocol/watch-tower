@@ -905,3 +905,75 @@ it("covers one withdrawal on a fill-or-kill BUY", async () => {
     BigInt(order.buyAmount) * oracleRate + 2n
   );
 });
+
+function leverageInputs(start = "5", refreshed = start) {
+  const healthFactor = parseEther(start);
+  const position = { healthFactor, collateralBalance: 0, allowance: 0 };
+  const base = portfolio(
+    { needsProtection: false, config: { expiry }, position },
+    800_000_000n // $8 of other debt brings the total to $100.
+  );
+  const liquidity = 3_000_000_000n;
+  const adjustedCollateral = parseUnits(refreshed, 10).toBigInt();
+  const allowance = liquidity;
+  return {
+    ...base,
+    partiallyFillable: false,
+    limits: { ...base.limits, flashLiquidity: liquidity },
+    config: { ...base.config, leverageTriggerHF: healthFactor },
+    leverage: { allowance, liquidity, supplyBuffer: 2n, adjustedCollateral },
+  };
+}
+
+it("includes both fees and debt rounding at the borrow limit", async () => {
+  const inputs = leverageInputs();
+  inputs.leverage.allowance = 500_000_000n;
+  const maxLoan = ((inputs.leverage.allowance - 1n) * 10_000n) / 10_005n;
+  const book = buyBook(() => maxLoan);
+  const result = await quote(book, inputs);
+  if (!result.ok) throw Error(result.reason);
+  const { order, principal, appData } = result;
+  expect(principal).toBe(maxLoan);
+  expect(loanRepayment(principal, 5n) + 1n).toBe(inputs.leverage.allowance);
+  expect(order.sellAmount).toBe(String(principal));
+  expect(JSON.parse(appData).metadata.flashloan).toMatchObject({
+    token: debt,
+    amount: order.sellAmount,
+    receiver: protector,
+  });
+  const expensive = buyBook(() => maxLoan + 1n);
+  expect(await quote(expensive, inputs)).toMatchObject({
+    ok: false,
+    code: QuoteError.PAIR_UNREACHABLE,
+  });
+  expect(expensive.getQuote).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  ["5", "5"],
+  ["1.2005", "1.2005"],
+  ["1.2005", "1.20193087"],
+])(
+  "sizes toward 1.2 from HF %s with refreshed HF %s",
+  async (start, refreshed) => {
+    const book = buyBook((buy) => buy / oracleRate);
+    const result = await quote(book, leverageInputs(start, refreshed));
+    if (!result.ok) throw Error(result.reason);
+    const totalDebt = 100_000_000n + loanRepayment(result.principal, 5n);
+    const added = (BigInt(result.order.buyAmount) * 840n) / 10n ** 12n;
+    const hf =
+      ((parseUnits(refreshed, 8).toBigInt() + added) * wei("1")) / totalDebt;
+    expect(hf).toBeGreaterThanOrEqual(wei("1.2"));
+    expect(hf).toBeLessThan(wei(start));
+    expect(hf).toBeLessThan(wei("1.202"));
+  }
+);
+
+it("caps leverage by lender and debt liquidity", async () => {
+  const inputs = leverageInputs();
+  const book = buyBook((buy) => buy / oracleRate);
+  inputs.limits.flashLiquidity = 200_000_000n;
+  expect(await quote(book, inputs)).toMatchObject({ principal: 200_000_000n });
+  inputs.leverage.liquidity = 100_050_000n;
+  expect(await quote(book, inputs)).toMatchObject({ principal: 100_000_000n });
+});
